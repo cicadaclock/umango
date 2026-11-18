@@ -28,7 +28,7 @@ if [ "${1:-}" != "--quick" ] && [ -x "$merge_tool" ]; then
 	RUSTFLAGS="-Cprofile-generate=$profile_directory" CARGO_TARGET_DIR="$recording_directory" \
 		cargo build --release --manifest-path engine/Cargo.toml
 	cp "$recording_directory/release/racesim.dll" "$library"
-	if go run ./cmd/engine_training racesim; then
+	if RACESIM_DEVICE=cpu go run ./cmd/engine_training racesim; then
 		"$merge_tool" merge -o "$profile_directory/merged.profdata" "$profile_directory"
 		final_flags="-Cprofile-use=$profile_directory/merged.profdata"
 	else

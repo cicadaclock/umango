@@ -331,12 +331,11 @@ func RunSkillSurvey(config *SkillSurveyConfig, stop *atomic.Bool, report func(Sk
 	views := make([]SkillTrial, len(trials))
 	viewed := make([]*SkillTrial, len(trials))
 	outcomes := make([][]SkillOutcome, len(trials))
-	onGpu := config.Engine.RunsSkillTrialsOnGpu()
 	for first, last := 0, 0; first < SkillSurveyBatches; first = last {
 		if stop.Load() {
 			return nil
 		}
-		last = surveyCallEnd(first, onGpu)
+		last = surveyCallEnd(first, config.Engine.RunsSkillTrialsOnGpu())
 		racesPerCourse := (last - first) * SkillSurveyBatchRaces
 		for c := range trials {
 			views[c] = trials[c].batchesView(first, last)

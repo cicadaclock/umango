@@ -512,8 +512,7 @@ pub unsafe extern "C" fn racesim_run_skill_trials(
             .map(|(&at, trial)| unsafe { std::slice::from_raw_parts_mut(at, trial.skill_count * trial.variation_count) })
             .collect();
         #[cfg(feature = "gpu")]
-        if gpu_trials::available(data) {
-            gpu_trials::run_skill_trials(data, base, &trials, &mut outputs)?;
+        if gpu_trials::available(data) && gpu_trials::run_skill_trials(data, base, &trials, &mut outputs) {
             return Ok(0);
         }
         for (trial, output) in trials.into_iter().zip(outputs) {
