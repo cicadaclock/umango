@@ -13,7 +13,7 @@ import (
 
 const (
 	// Interface version of the engine library that this package calls
-	interfaceVersion = 7
+	interfaceVersion = 8
 	// Longest failure text that this package reads from the library
 	errorTextCapacity = 1024
 )
@@ -25,7 +25,7 @@ type Engine struct {
 	// Game data that the library holds
 	data uintptr
 
-	prepare, release, run, releaseSkillSpans, possibleSkills, watchSkills, runSkillTrial, lastError *syscall.LazyProc
+	prepare, release, run, releaseSkillSpans, possibleSkills, skillTrialsUseGpu, watchSkills, runSkillTrial, lastError *syscall.LazyProc
 }
 
 // skillTrialRequest is a SkillTrial in the layout of the library's SkillTrial
@@ -83,13 +83,14 @@ func Open(files Files) (*Engine, error) {
 		run:               library.NewProc("racesim_run"),
 		releaseSkillSpans: library.NewProc("racesim_release_skill_spans"),
 		possibleSkills:    library.NewProc("racesim_possible_skills"),
+		skillTrialsUseGpu: library.NewProc("racesim_skill_trials_use_gpu"),
 		watchSkills:       library.NewProc("racesim_watch_skill_trials"),
 		runSkillTrial:     library.NewProc("racesim_run_skill_trials"),
 		lastError:         library.NewProc("racesim_last_error"),
 	}
 	procs := [...]*syscall.LazyProc{
-		version, open, e.prepare, e.release, e.run, e.releaseSkillSpans, e.possibleSkills, e.watchSkills, e.runSkillTrial,
-		e.lastError,
+		version, open, e.prepare, e.release, e.run, e.releaseSkillSpans, e.possibleSkills, e.skillTrialsUseGpu, e.watchSkills,
+		e.runSkillTrial, e.lastError,
 	}
 	for _, proc := range procs {
 		if err := proc.Find(); err != nil {
@@ -173,9 +174,15 @@ func (e *Engine) PossibleSkills(race PreparedRace, trial *SkillTrial, possible [
 	return nil
 }
 
+// RunsSkillTrialsOnGpu returns whether RunSkillTrials runs its races on the GPU. The first call
+// builds the GPU kernels.
+func (e *Engine) RunsSkillTrialsOnGpu() bool {
+	usesGpu, _, _ := e.skillTrialsUseGpu.Call(e.data)
+	return usesGpu != 0
+}
+
 // WatchSkills runs, for each trial, one race per variation with every skill of the trial watching,
-// and stores each trial's baselines and activation flags. The library runs every trial's races at
-// once, on the GPU when the machine has one.
+// and stores each trial's baselines and activation flags. The library runs these races on the CPU.
 func (e *Engine) WatchSkills(race PreparedRace, trials []*SkillTrial) error {
 	requests := make([]skillTrialRequest, len(trials))
 	for i, t := range trials {
@@ -191,8 +198,8 @@ func (e *Engine) WatchSkills(race PreparedRace, trials []*SkillTrial) error {
 
 // RunSkillTrials runs, for each trial, the races of each skill on the variations where the skill or
 // the tier that it replaces activated, and stores what each changed in that trial's outcomes:
-// len(SkillIds) runs of len(Variations), in variation order. The library runs every trial's races at
-// once, on the GPU when the machine has one.
+// len(SkillIds) runs of len(Variations), in variation order. On the GPU the library runs every
+// trial's races at once.
 func (e *Engine) RunSkillTrials(race PreparedRace, trials []*SkillTrial, outcomes [][]SkillOutcome) error {
 	requests := make([]skillTrialRequest, len(trials))
 	outputs := make([]*SkillOutcome, len(trials))

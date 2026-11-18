@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	// Races per course between reports of the skill summaries
+	// Races per course of one batch
 	SkillSurveyBatchRaces = 10
 	// Batches of a complete skill survey
 	SkillSurveyBatches = 10
@@ -236,7 +236,7 @@ type courseTrial struct {
 	trial SkillTrial
 	// Index in the survey of each skill of the trial
 	skillIndexes []int32
-	// Outcomes of one batch
+	// Outcomes of the latest engine call
 	outcomes []SkillOutcome
 }
 
@@ -254,9 +254,9 @@ type skillSurvey struct {
 // RunSkillSurvey simulates each skill that the runner could learn on every course of the pool. A
 // first pass of watching races gives the baselines and every proc rate. Batches of races then
 // measure what each skill changes, on only the races where it activated. After the first stage only
-// the contenders of each score column run on. It reports after the first pass, after each course run
-// and after each batch, and returns when the survey completes or soon after stop is set. The seeds
-// follow from the round's seed, so a repeated survey gives the same result.
+// the contenders of each score column run on. It reports after the first pass and after each engine
+// call, and returns when the survey completes or after the running call once stop is set. The seeds
+// follow from the round's seed, so a repeated survey gives the same result on either device.
 func RunSkillSurvey(config *SkillSurveyConfig, stop *atomic.Bool, report func(SkillSurveyReport)) error {
 	race, err := config.Engine.Prepare(config.Round.SavedRace)
 	if err != nil {
@@ -331,30 +331,33 @@ func RunSkillSurvey(config *SkillSurveyConfig, stop *atomic.Bool, report func(Sk
 	views := make([]SkillTrial, len(trials))
 	viewed := make([]*SkillTrial, len(trials))
 	outcomes := make([][]SkillOutcome, len(trials))
-	for batch := range SkillSurveyBatches {
+	onGpu := config.Engine.RunsSkillTrialsOnGpu()
+	for first, last := 0, 0; first < SkillSurveyBatches; first = last {
 		if stop.Load() {
 			return nil
 		}
+		last = surveyCallEnd(first, onGpu)
+		racesPerCourse := (last - first) * SkillSurveyBatchRaces
 		for c := range trials {
-			views[c] = trials[c].batchView(batch)
+			views[c] = trials[c].batchesView(first, last)
 			viewed[c] = &views[c]
-			outcomes[c] = trials[c].outcomes
+			outcomes[c] = trials[c].outcomes[:len(views[c].SkillIds)*racesPerCourse]
 		}
 		if err := config.Engine.RunSkillTrials(race, viewed, outcomes); err != nil {
 			return err
 		}
 		for c := range trials {
-			survey.addOutcomes(&trials[c])
+			survey.addOutcomes(&trials[c], racesPerCourse)
 			racesDone += countRaces(views[c].Activations)
 		}
-		state.CourseRuns += len(trials)
+		state.CourseRuns += (last - first) * len(trials)
 		racesLeft := max(plannedRaces-racesDone, 0)
 		state.SecondsLeft = time.Since(began).Seconds() * float64(racesLeft) / float64(max(racesDone, 1))
 		report(state)
-		survey.finishBatch()
-		if batch+1 == surveyFirstStageBatches {
+		survey.finishRaces(racesPerCourse)
+		if last == surveyFirstStageBatches {
 			survey.stopOutsideContenders(trials)
-			plannedRaces = racesDone + racesAfterBatch(trials, batch)
+			plannedRaces = racesDone + racesAfterBatch(trials, last-1)
 		}
 		state.RacesPerCourse = survey.racesPerCourse
 		state.Summaries = survey.summaries()
@@ -362,6 +365,19 @@ func RunSkillSurvey(config *SkillSurveyConfig, stop *atomic.Bool, report func(Sk
 		state.Summaries = nil
 	}
 	return nil
+}
+
+// surveyCallEnd returns the batch that follows the engine call starting at batch first. A GPU call
+// takes nearly the same time for few races as for many, so it holds every remaining batch of its
+// stage. A CPU call holds one batch, which keeps the race stops that it stores small.
+func surveyCallEnd(first int, onGpu bool) int {
+	switch {
+	case !onGpu:
+		return first + 1
+	case first < surveyFirstStageBatches:
+		return surveyFirstStageBatches
+	}
+	return SkillSurveyBatches
 }
 
 // candidateSkills returns the skills that a runner could still learn. A skill counts when the
@@ -423,7 +439,7 @@ func (s *skillSurvey) newCourseTrial(whole *SkillTrial, flags []uint8) courseTri
 			Activations:      make([]uint8, count*SkillSurveyRaces),
 		},
 		skillIndexes: make([]int32, 0, count),
-		outcomes:     make([]SkillOutcome, count*SkillSurveyBatchRaces),
+		outcomes:     make([]SkillOutcome, count*SkillSurveyRaces),
 	}
 	for k, flag := range flags {
 		if flag == 0 {
@@ -462,10 +478,10 @@ func drawVariations(variations []RaceVariation, config *SkillSurveyConfig, total
 	}
 }
 
-// batchView returns the trial narrowed to the races of one batch
-func (t *courseTrial) batchView(batch int) SkillTrial {
+// batchesView returns the trial narrowed to the races of the batches from firstBatch up to lastBatch
+func (t *courseTrial) batchesView(firstBatch, lastBatch int) SkillTrial {
 	view := t.trial
-	first, last := batch*SkillSurveyBatchRaces, (batch+1)*SkillSurveyBatchRaces
+	first, last := firstBatch*SkillSurveyBatchRaces, lastBatch*SkillSurveyBatchRaces
 	count := len(t.trial.SkillIds)
 	view.Variations = t.trial.Variations[first:last]
 	view.Baselines = t.trial.Baselines[first:last]
@@ -526,9 +542,9 @@ func (s *skillSurvey) expectedRaces(trials []courseTrial) int {
 	return total - later + int(float64(later)*share)
 }
 
-// finishBatch counts a batch that every course ran for the skills that still run
-func (s *skillSurvey) finishBatch() {
-	s.racesPerCourse += SkillSurveyBatchRaces
+// finishRaces counts the races per course that every course ran for the skills that still run
+func (s *skillSurvey) finishRaces(racesPerCourse int) {
+	s.racesPerCourse += racesPerCourse
 	for i := range s.tallies {
 		if !s.tallies[i].stopped {
 			s.tallies[i].racesPerCourse = s.racesPerCourse
@@ -574,11 +590,11 @@ func (s *skillSurvey) stopOutsideContenders(trials []courseTrial) {
 	}
 }
 
-// addOutcomes adds the outcomes of one batch of one course
-func (s *skillSurvey) addOutcomes(t *courseTrial) {
+// addOutcomes adds the outcomes of one engine call of one course, which ran racesPerCourse races
+func (s *skillSurvey) addOutcomes(t *courseTrial, racesPerCourse int) {
 	for i, k := range t.skillIndexes {
 		tally := &s.tallies[k]
-		for _, o := range t.outcomes[i*SkillSurveyBatchRaces : (i+1)*SkillSurveyBatchRaces] {
+		for _, o := range t.outcomes[i*racesPerCourse : (i+1)*racesPerCourse] {
 			tally.winDelta += int64(o.WinDelta)
 			tally.scoreDelta += int64(o.ScoreDelta)
 		}

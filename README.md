@@ -18,6 +18,6 @@ This uses the fork in `../uma-race-simulator`, cloning it there if needed, then 
 
 The Skill Analysis tab tests every possible skill on an existing TT uma. Pick a TT category and an uma from your latest saved team trial race. The field of that round runs on every racecourse of the category's pool, with randomized season, weather, and ground condition, and gates shuffled per race.
 
-Skills are filtered out based on whether they can activate on the course and strategy of your uma. Remaining skills are simulated 100 times to get the average score gain per skill. The table runs 10 races per course, up to 100, and can be stopped at any time. A full run takes a few minutes.
+Skills are filtered out based on whether they can activate on the course and strategy of your uma. Remaining skills are simulated 100 times to get the average score gain per skill. The table updates as groups of races finish, up to 100 races per course, and a run can be stopped between updates. A full run takes a few minutes.
 
 Score is what the uma earns in the race minus the ace, opponent rating, streak and support bonus scores. This means if your uma runs out of stamina consistently, then stamina skills may add more score than what the skill is worth as your uma may now be able to finish 1/2/3. The skill point cost is before any hint discount, and an upgrade costs only what it adds beyond the previous skill tier.

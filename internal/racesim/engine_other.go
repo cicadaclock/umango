@@ -37,6 +37,11 @@ func (*Engine) PossibleSkills(PreparedRace, *SkillTrial, []uint8) error {
 	return errUnsupported
 }
 
+// RunsSkillTrialsOnGpu reports that this platform has no engine library to run on the GPU
+func (*Engine) RunsSkillTrialsOnGpu() bool {
+	return false
+}
+
 // WatchSkills reports that this platform cannot load the engine library
 func (*Engine) WatchSkills(PreparedRace, []*SkillTrial) error {
 	return errUnsupported

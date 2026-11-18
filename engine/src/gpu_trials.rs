@@ -9,13 +9,9 @@ use uma_race_sim::gpu::simulate::RaceOutcome;
 use uma_race_sim::gpu::{Gpu, GpuSim};
 use uma_race_sim::sim::race;
 
-use crate::{
-    BaselineOutcome, FIRED_REPLACED_TIER, FIRED_SKILL, RunnerRecord, ScoreRules, SkillOutcome, SkillTrial, team_trial_score,
-    trial_parts, varied_race,
-};
+use crate::{RunnerRecord, ScoreRules, SkillOutcome, SkillTrial, team_trial_score, trial_parts, varied_race};
 
-/// Environment variable that moves the trials to the GPU when it is `gpu`. The CPU is the default: with its race
-/// stops it finishes a survey sooner, because every skill race of a survey is its own lobby on the GPU.
+/// Environment variable that moves the skill races to the GPU when it is `gpu`.
 const DEVICE_VARIABLE: &str = "RACESIM_DEVICE";
 
 /// The GPU and its kernels, built on first use for the game data of the process. None: no usable GPU.
@@ -64,42 +60,6 @@ fn outcome_score(outcome: &RaceOutcome, input: &RaceInput, gate: usize, rules: &
     let events = horse.skills.iter().map(|c| (c.skill_id, c.events));
     let positioning = rules.positioning.iter().enumerate().filter(|&(k, _)| horse.positioning_bits >> k & 1 != 0).map(|(_, &v)| v);
     team_trial_score(&record, &input.horses[gate], rules, data, events) + positioning.sum::<i32>()
-}
-
-/// `racesim_watch_skills` for every trial at once: one race per variation with every skill watching.
-pub fn watch_skills(data: &'static GameData, base: &RaceInput, trials: &[&SkillTrial]) -> Result<(), String> {
-    let sim = simulator(data).ok_or("no GPU")?.lock().map_err(|_| "the GPU simulator failed earlier")?;
-    let mut inputs = Vec::new();
-    let mut places = Vec::new();
-    for (t, trial) in trials.iter().enumerate() {
-        let parts = unsafe { trial_parts(trial) };
-        for (v, variation) in parts.variations.iter().enumerate() {
-            let (mut input, gate) = varied_race(base, trial, variation);
-            let horse = &mut input.horses[gate];
-            horse.skills.extend(parts.skills.iter().map(|&skill_id| SkillInput { skill_id, level: 1 }));
-            horse.muted_skills = parts.skills.to_vec();
-            horse.observed_skills = parts.skills.to_vec();
-            inputs.push(tracked(input, gate));
-            places.push((t, v, gate));
-        }
-    }
-    let borders: Vec<f32> = trials.iter().map(|trial| border_time(&varied_race(base, trial, &unsafe { trial_parts(trial) }.variations[0]).0, data)).collect();
-    let (outcomes, _) = sim.0.outcomes_with_report(&inputs)?;
-    for ((outcome, input), &(t, v, gate)) in outcomes.iter().zip(&inputs).zip(&places) {
-        let parts = unsafe { trial_parts(trials[t]) };
-        let rules = unsafe { &*trials[t].score_rules };
-        let row = unsafe { std::slice::from_raw_parts_mut(trials[t].activations.add(v * parts.skills.len()), parts.skills.len()) };
-        let fired = |id: i32| outcome.horses[gate].skills.iter().any(|c| c.skill_id == id && c.spans > 0);
-        for (k, flag) in row.iter_mut().enumerate() {
-            *flag = if fired(parts.skills[k]) { FIRED_SKILL } else { 0 } | if parts.replaced[k] != 0 && fired(parts.replaced[k]) { FIRED_REPLACED_TIER } else { 0 };
-        }
-        let baseline = unsafe { &mut *trials[t].baselines.add(v) };
-        *baseline = BaselineOutcome {
-            score: outcome_score(outcome, input, gate, rules, borders[t], data),
-            finish_order: outcome.results[gate].finish_order,
-        };
-    }
-    Ok(())
 }
 
 /// `racesim_run_skill_trial` for every trial at once: each skill race of a variation where the skill or the tier it

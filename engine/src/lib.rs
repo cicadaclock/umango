@@ -24,7 +24,7 @@ use uma_race_sim::sim::tick;
 static ALLOCATOR: ArenaAllocator = ArenaAllocator;
 
 /// Version of this interface, checked by the application when it loads the library.
-const INTERFACE_VERSION: u32 = 7;
+const INTERFACE_VERSION: u32 = 8;
 
 /// HP that runs out within this many meters of the goal does not count as running out short of the goal.
 const HP_OUT_GOAL_MARGIN: f32 = 0.1;
@@ -398,9 +398,29 @@ pub unsafe extern "C" fn racesim_possible_skills(
     })
 }
 
+/// Returns 1 when `racesim_run_skill_trials` runs its races on the GPU, otherwise 0. The first call builds the GPU
+/// kernels. A GPU call takes nearly the same time for few races as for many, so its caller should pass many at once.
+///
+/// # Safety
+/// `data` must come from `racesim_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn racesim_skill_trials_use_gpu(data: *const GameData) -> usize {
+    guarded(0, || {
+        #[cfg(feature = "gpu")]
+        if gpu_trials::available(unsafe { &*data }) {
+            return Ok(1);
+        }
+        #[cfg(not(feature = "gpu"))]
+        let _ = data;
+        Ok(0)
+    })
+}
+
 /// Simulates one race per variation with every skill of the trial silently watching, which is the baseline race bit for
-/// bit, and stores the baseline of each variation and which skills activated. Leaves one processor thread free for the
-/// window. Returns 0 on success. One caller at a time may use the race. The data is read only.
+/// bit, and stores the baseline of each variation and which skills activated. These races run on the CPU on every
+/// device: each carries every candidate skill, too large a program for the GPU to run few of them quickly. Leaves one
+/// processor thread free for the window. Returns 0 on success. One caller at a time may use the race. The data is read
+/// only.
 ///
 /// # Safety
 /// `data` must come from `racesim_open` and `race` from `racesim_prepare_saved_race`. The arrays of `trial` must be
@@ -414,13 +434,7 @@ pub unsafe extern "C" fn racesim_watch_skill_trials(
 ) -> i32 {
     guarded(1, || {
         let (data, base) = unsafe { (&*data, &*race) };
-        let trials: Vec<&SkillTrial> = unsafe { std::slice::from_raw_parts(trials, count) }.iter().collect();
-        #[cfg(feature = "gpu")]
-        if gpu_trials::available(data) {
-            gpu_trials::watch_skills(data, base, &trials)?;
-            return Ok(0);
-        }
-        for trial in trials {
+        for trial in unsafe { std::slice::from_raw_parts(trials, count) } {
             watch_skills(data, base, trial)?;
         }
         Ok(0)
