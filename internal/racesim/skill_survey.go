@@ -21,6 +21,8 @@ const (
 	surveyFirstStageBatches = 3
 	// Skills of each score column that continue after the first stage
 	surveyContendersPerColumn = 30
+	// Lowest proc rate of a skill that continues after the watching races
+	surveyMinimumProcRate = 0.30
 	// Lone Wolf, which skill surveys leave out
 	excludedSkillId = 201641
 )
@@ -227,7 +229,7 @@ type surveyTally struct {
 	skillPoints int
 	// Races per course whose win and score changes are added
 	racesPerCourse int
-	// Whether the skill can activate on some course
+	// Whether the skill can activate on some course and the watching races did not cull it
 	possible bool
 	// Whether the skill runs no more races
 	stopped bool
@@ -254,8 +256,9 @@ type skillSurvey struct {
 }
 
 // RunSkillSurvey simulates each skill that the runner could learn on every course of the pool. A
-// first pass of watching races gives the baselines and every proc rate. Batches of races then
-// measure what each skill changes, on only the races where it activated. After the first stage only
+// first pass of watching races gives the baselines and every proc rate, and culls the skills below
+// the minimum proc rate. Batches of races then measure what each remaining skill changes, on only
+// the races where it activated. After the first stage only
 // the contenders of each score column run on. It reports after the first pass and after each engine
 // call, and returns when the survey completes or after the running call once stop is set. The seeds
 // follow from the round's seed, so a repeated survey gives the same result on either device.
@@ -324,6 +327,7 @@ func RunSkillSurvey(config *SkillSurveyConfig, stop *atomic.Bool, report func(Sk
 		state.RacesSimulated += len(trials[c].trial.Variations)
 	}
 	state.PossibleSkills = survey.possibleSkillCount()
+	survey.cullWatchedSkills(trials)
 	state.Summaries = survey.summaries()
 	state.Baseline = survey.baseline()
 	report(state)
@@ -507,6 +511,31 @@ func (s *skillSurvey) addWatchingRaces(t *courseTrial) {
 	}
 }
 
+// cullWatchedSkills removes each skill below the minimum proc rate from the survey
+func (s *skillSurvey) cullWatchedSkills(trials []courseTrial) {
+	watched := float64(SkillSurveyRaces * s.courseCount)
+	for i := range s.tallies {
+		if float64(s.tallies[i].activated)/watched < surveyMinimumProcRate {
+			s.tallies[i].possible = false
+		}
+	}
+	for c := range trials {
+		for k, index := range trials[c].skillIndexes {
+			if !s.tallies[index].possible {
+				trials[c].clearSkillRaces(k, 0)
+			}
+		}
+	}
+}
+
+// clearSkillRaces removes the flags of skill k from a row onward, so the engine does not run its races
+func (t *courseTrial) clearSkillRaces(k, firstRow int) {
+	count := len(t.skillIndexes)
+	for row := firstRow; row < SkillSurveyRaces; row++ {
+		t.trial.Activations[row*count+k] = 0
+	}
+}
+
 // skillPointsBeyondTier returns what a skill costs beyond the lower tier that it would replace
 func skillPointsBeyondTier(skillPoints func([]int) int, skillId, replacedId int32) int {
 	points := skillPoints([]int{int(skillId)})
@@ -579,16 +608,10 @@ func (s *skillSurvey) stopOutsideContenders(trials []courseTrial) {
 	for i := range s.tallies {
 		s.tallies[i].stopped = !keep[i]
 	}
-	firstLaterRow := surveyFirstStageBatches * SkillSurveyBatchRaces
 	for c := range trials {
-		t := &trials[c]
-		count := len(t.skillIndexes)
-		for k, index := range t.skillIndexes {
-			if keep[index] {
-				continue
-			}
-			for row := firstLaterRow; row < SkillSurveyRaces; row++ {
-				t.trial.Activations[row*count+k] = 0
+		for k, index := range trials[c].skillIndexes {
+			if !keep[index] {
+				trials[c].clearSkillRaces(k, surveyFirstStageBatches*SkillSurveyBatchRaces)
 			}
 		}
 	}
