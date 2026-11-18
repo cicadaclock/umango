@@ -3,12 +3,19 @@ package ui
 import (
 	"cmp"
 	"fmt"
+	"image"
 	"log"
+	"math"
 	"slices"
 	"strconv"
 	"sync/atomic"
+	"time"
 
+	"gioui.org/f32"
 	"gioui.org/layout"
+	"gioui.org/op"
+	"gioui.org/op/clip"
+	"gioui.org/op/paint"
 	"gioui.org/text"
 	"gioui.org/unit"
 	"gioui.org/widget"
@@ -38,7 +45,16 @@ const (
 	skillAnalysisRowHeight      = unit.Dp(26)
 	// Space between the groups of controls in the toolbar
 	skillAnalysisGroupGap = unit.Dp(14)
-	skillAnalysisCaptionY = unit.Dp(6)
+	// Diameter of the indicator of a running analysis
+	skillAnalysisIndicatorSize = unit.Dp(16)
+	// Time between frames of the indicator, which leaves the GPU to the races
+	skillAnalysisIndicatorInterval = time.Second / 30
+	// Width of the indicator's ring as a fraction of its radius
+	skillAnalysisIndicatorThickness = 0.25
+	// Angle that the indicator's ring covers, and the straight segments that approximate it
+	skillAnalysisIndicatorSweep    = 1.5 * math.Pi
+	skillAnalysisIndicatorSegments = 24
+	skillAnalysisCaptionY          = unit.Dp(6)
 	// A narrow window wraps the caption
 	skillAnalysisCaptionLines = 2
 	// Runners on one team
@@ -459,7 +475,7 @@ func (p *skillAnalysisPage) instruction() string {
 func (p *skillAnalysisPage) layoutToolbar(gtx layout.Context, theme *material.Theme) layout.Dimensions {
 	return layoutPageToolbar(gtx, func(gtx layout.Context) layout.Dimensions {
 		gap := layout.Rigid(layout.Spacer{Width: skillAnalysisGroupGap}.Layout)
-		children := make([]layout.FlexChild, 0, teamRunnerCount+5)
+		children := make([]layout.FlexChild, 0, teamRunnerCount+8)
 		children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			if p.running {
 				gtx = gtx.Disabled()
@@ -498,10 +514,44 @@ func (p *skillAnalysisPage) layoutToolbar(gtx layout.Context, theme *material.Th
 				return layoutActionButton(gtx, theme, &p.startButton, label, !ready)
 			}),
 			gap,
-			layout.Flexed(1, textLabel(theme, smallTextSize, p.statusText(), statusColor).Layout),
 		)
+		if p.running {
+			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layoutAnalysisIndicator(gtx)
+			}), gap)
+		}
+		children = append(children, layout.Flexed(1, textLabel(theme, smallTextSize, p.statusText(), statusColor).Layout))
 		return layout.Flex{Alignment: layout.Middle}.Layout(gtx, children...)
 	})
+}
+
+// layoutAnalysisIndicator draws the circular indicator of a running analysis, an open ring that
+// turns once each second. The ring is a filled outline, because a curved stroke leaks color into
+// the area that it encloses.
+func layoutAnalysisIndicator(gtx layout.Context) layout.Dimensions {
+	gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(skillAnalysisIndicatorInterval)})
+	size := gtx.Dp(skillAnalysisIndicatorSize)
+	outer := float32(size) / 2
+	inner := outer * (1 - skillAnalysisIndicatorThickness)
+	start := 2 * math.Pi * float64(gtx.Now.UnixNano()%int64(time.Second)) / float64(time.Second)
+	ringPoint := func(radius float32, segment int) f32.Point {
+		sin, cos := math.Sincos(start + skillAnalysisIndicatorSweep*float64(segment)/skillAnalysisIndicatorSegments)
+		return f32.Pt(outer+radius*float32(cos), outer+radius*float32(sin))
+	}
+	var ring clip.Path
+	ring.Begin(gtx.Ops)
+	ring.MoveTo(ringPoint(outer, 0))
+	for segment := 1; segment <= skillAnalysisIndicatorSegments; segment++ {
+		ring.LineTo(ringPoint(outer, segment))
+	}
+	for segment := skillAnalysisIndicatorSegments; segment >= 0; segment-- {
+		ring.LineTo(ringPoint(inner, segment))
+	}
+	ring.Close()
+	defer clip.Outline{Path: ring.End()}.Op().Push(gtx.Ops).Pop()
+	paint.ColorOp{Color: colorAccent}.Add(gtx.Ops)
+	paint.PaintOp{}.Add(gtx.Ops)
+	return layout.Dimensions{Size: image.Pt(size, size)}
 }
 
 // layoutResult draws the caption above the table
