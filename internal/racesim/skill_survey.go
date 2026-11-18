@@ -210,6 +210,8 @@ type SkillSurveyReport struct {
 	CourseRuns, TotalCourseRuns int
 	// Estimated seconds until the survey completes, 0 before the first course run finishes
 	SecondsLeft float64
+	// Races simulated so far, the watching races included
+	RacesSimulated int
 	// Races per course behind the win and score changes. The proc rates and the baseline come from the
 	// watching races, so they are complete at 0.
 	RacesPerCourse int
@@ -319,6 +321,7 @@ func RunSkillSurvey(config *SkillSurveyConfig, stop *atomic.Bool, report func(Sk
 	}
 	for c := range trials {
 		survey.addWatchingRaces(&trials[c])
+		state.RacesSimulated += len(trials[c].trial.Variations)
 	}
 	state.PossibleSkills = survey.possibleSkillCount()
 	state.Summaries = survey.summaries()
@@ -347,7 +350,9 @@ func RunSkillSurvey(config *SkillSurveyConfig, stop *atomic.Bool, report func(Sk
 		}
 		for c := range trials {
 			survey.addOutcomes(&trials[c], racesPerCourse)
-			racesDone += countRaces(views[c].Activations)
+			skillRaces := countRaces(views[c].Activations)
+			racesDone += skillRaces
+			state.RacesSimulated += skillRaces
 		}
 		state.CourseRuns += (last - first) * len(trials)
 		racesLeft := max(plannedRaces-racesDone, 0)

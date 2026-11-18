@@ -36,9 +36,7 @@ const (
 	watchingRacesText       = "Watching %d races per course for skill activations…"
 	missingEngineText       = "The race engine files are missing, as the Simulator tab lists"
 	findingSkillsText       = "Finding skills that can activate…"
-	skillAnalysisCaption    = "Proc%: races in which the skill activated. Win: change of win rate. " +
-		"Average marginal score: points per race before bonuses, including races without an activation. " +
-		"Score per SP: that average per skill point. ~: fewer races."
+	racesSimulatedText      = "%s races simulated in %.1f seconds"
 	// Marks a value of a skill that stopped before the contenders
 	skillAnalysisFewerRacesMark = "~"
 	skillAnalysisEmptyCell      = "-"
@@ -54,9 +52,6 @@ const (
 	// Angle that the indicator's ring covers, and the straight segments that approximate it
 	skillAnalysisIndicatorSweep    = 1.5 * math.Pi
 	skillAnalysisIndicatorSegments = 24
-	skillAnalysisCaptionY          = unit.Dp(6)
-	// A narrow window wraps the caption
-	skillAnalysisCaptionLines = 2
 	// Runners on one team
 	teamRunnerCount = 3
 	// Column of the score per skill point, by which the table first sorts
@@ -132,6 +127,8 @@ type skillAnalysisUpdate struct {
 	// The analysis has ended, and err holds its failure if any
 	finished bool
 	err      error
+	// Time from the start of the analysis to its end
+	elapsed time.Duration
 }
 
 // skillAnalysisPage simulates each skill that one uma of a team could learn on every course of the
@@ -153,7 +150,9 @@ type skillAnalysisPage struct {
 	rows           []skillAnalysisRow
 	baseline       racesim.SkillSurveyBaseline
 	report         racesim.SkillSurveyReport
-	errorText      string
+	// Time that the last finished analysis took
+	elapsed   time.Duration
+	errorText string
 	// Category and uma of the analysis that the table shows
 	analysisTitle string
 	// Races per course behind the win and score changes of the rows, negative before the first rows
@@ -313,6 +312,7 @@ func (p *skillAnalysisPage) runAnalysis(
 		rows   []skillAnalysisRow
 		latest racesim.SkillSurveyReport
 	)
+	began := time.Now()
 	engine, err := p.engines.open(files)
 	if err == nil {
 		config.Engine = engine
@@ -324,7 +324,7 @@ func (p *skillAnalysisPage) runAnalysis(
 			p.deliver(skillAnalysisUpdate{report: report, rows: rows}, invalidate)
 		})
 	}
-	p.deliver(skillAnalysisUpdate{report: latest, rows: rows, finished: true, err: err}, invalidate)
+	p.deliver(skillAnalysisUpdate{report: latest, rows: rows, finished: true, err: err, elapsed: time.Since(began)}, invalidate)
 }
 
 // deliver passes an update to the window goroutine, replacing a pending update that was not
@@ -368,6 +368,7 @@ func (p *skillAnalysisPage) applyUpdate(update skillAnalysisUpdate) {
 	}
 	if update.finished {
 		p.running = false
+		p.elapsed = update.elapsed
 		if update.err != nil {
 			log.Printf("analyze skills: %v", update.err)
 			p.errorText = update.err.Error()
@@ -424,12 +425,19 @@ func (p *skillAnalysisPage) detailText() string {
 		p.analysisTitle, p.racesShown, racesim.SkillSurveyRaces, p.baseline.Score, p.baseline.WinRate*100)
 }
 
-// statusText states the progress of the running analysis, or the last failure
+// statusText states the last failure, the progress of the running analysis, or the races and the
+// time of the finished analysis
 func (p *skillAnalysisPage) statusText() string {
-	if p.errorText != "" || !p.running {
+	if p.errorText != "" {
 		return p.errorText
 	}
 	r := &p.report
+	if !p.running {
+		if r.RacesSimulated == 0 {
+			return ""
+		}
+		return fmt.Sprintf(racesSimulatedText, groupedDigits(r.RacesSimulated), p.elapsed.Seconds())
+	}
 	if r.TotalCourseRuns == 0 {
 		return findingSkillsText
 	}
@@ -452,7 +460,7 @@ func (p *skillAnalysisPage) layout(gtx layout.Context, theme *material.Theme, in
 				if len(p.rows) == 0 {
 					return layoutCenteredText(gtx, theme, p.instruction(), colorTextMuted)
 				}
-				return p.layoutResult(gtx, theme)
+				return p.table.layout(gtx, theme)
 			}),
 		)
 	})
@@ -552,19 +560,4 @@ func layoutAnalysisIndicator(gtx layout.Context) layout.Dimensions {
 	paint.ColorOp{Color: colorAccent}.Add(gtx.Ops)
 	paint.PaintOp{}.Add(gtx.Ops)
 	return layout.Dimensions{Size: image.Pt(size, size)}
-}
-
-// layoutResult draws the caption above the table
-func (p *skillAnalysisPage) layoutResult(gtx layout.Context, theme *material.Theme) layout.Dimensions {
-	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			inset := layout.Inset{Top: skillAnalysisCaptionY, Bottom: skillAnalysisCaptionY, Left: tableCellPadding}
-			caption := textLabel(theme, smallTextSize, skillAnalysisCaption, colorTextMuted)
-			caption.MaxLines, caption.WrapPolicy = skillAnalysisCaptionLines, text.WrapWords
-			return inset.Layout(gtx, caption.Layout)
-		}),
-		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			return p.table.layout(gtx, theme)
-		}),
-	)
 }

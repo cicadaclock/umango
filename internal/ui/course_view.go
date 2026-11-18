@@ -162,7 +162,7 @@ func newCourseView(title string, distance int, layout *racesim.CourseLayout) *co
 		v.sectionLabels[i] = strconv.Itoa(i + 1)
 	}
 	for meters := 0; meters <= distance; meters += courseAxisLabelMeters {
-		v.axisLabels = append(v.axisLabels, courseMarker{float64(meters), groupedMeters(meters)})
+		v.axisLabels = append(v.axisLabels, courseMarker{float64(meters), groupedDigits(meters)})
 	}
 	return v
 }
@@ -173,7 +173,7 @@ func courseTitle(trackName string, course *racesim.CourseSet) string {
 	if course.Ground == groundDirt {
 		ground = "Dirt"
 	}
-	title := fmt.Sprintf("%s %s %sm", trackName, ground, groupedMeters(course.Distance))
+	title := fmt.Sprintf("%s %s %sm", trackName, ground, groupedDigits(course.Distance))
 	switch course.Inout {
 	case inoutInner:
 		title += " (Inner)"
@@ -193,12 +193,12 @@ func courseTitle(trackName string, course *racesim.CourseSet) string {
 	return title
 }
 
-// groupedMeters returns a distance with its thousands separated
-func groupedMeters(meters int) string {
-	if meters < 1000 {
-		return strconv.Itoa(meters)
+// groupedDigits returns a count with its thousands separated
+func groupedDigits(value int) string {
+	if value < 1000 {
+		return strconv.Itoa(value)
 	}
-	return fmt.Sprintf("%d,%03d", meters/1000, meters%1000)
+	return fmt.Sprintf("%s,%03d", groupedDigits(value/1000), value%1000)
 }
 
 // setHillProfile accumulates the height of the course over its slopes and scales it to the hill
