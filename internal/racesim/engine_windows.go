@@ -4,6 +4,7 @@ package racesim
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -12,7 +13,7 @@ import (
 
 const (
 	// Interface version of the engine library that this package calls
-	interfaceVersion = 6
+	interfaceVersion = 7
 	// Longest failure text that this package reads from the library
 	errorTextCapacity = 1024
 )
@@ -82,8 +83,8 @@ func Open(files Files) (*Engine, error) {
 		run:               library.NewProc("racesim_run"),
 		releaseSkillSpans: library.NewProc("racesim_release_skill_spans"),
 		possibleSkills:    library.NewProc("racesim_possible_skills"),
-		watchSkills:       library.NewProc("racesim_watch_skills"),
-		runSkillTrial:     library.NewProc("racesim_run_skill_trial"),
+		watchSkills:       library.NewProc("racesim_watch_skill_trials"),
+		runSkillTrial:     library.NewProc("racesim_run_skill_trials"),
 		lastError:         library.NewProc("racesim_last_error"),
 	}
 	procs := [...]*syscall.LazyProc{
@@ -172,32 +173,44 @@ func (e *Engine) PossibleSkills(race PreparedRace, trial *SkillTrial, possible [
 	return nil
 }
 
-// WatchSkills simulates one race per variation with every skill of the trial silently watching, on
-// all processor threads but one. It stores the runner's baseline for each variation and which skills
-// activated, in trial.Baselines and trial.Activations.
-func (e *Engine) WatchSkills(race PreparedRace, trial *SkillTrial) error {
-	request := trial.request()
-	status, _, _ := e.watchSkills.Call(e.data, uintptr(race), uintptr(unsafe.Pointer(&request)))
+// WatchSkills runs, for each trial, one race per variation with every skill of the trial watching,
+// and stores each trial's baselines and activation flags. The library runs every trial's races at
+// once, on the GPU when the machine has one.
+func (e *Engine) WatchSkills(race PreparedRace, trials []*SkillTrial) error {
+	requests := make([]skillTrialRequest, len(trials))
+	for i, t := range trials {
+		requests[i] = t.request()
+	}
+	status, _, _ := e.watchSkills.Call(e.data, uintptr(race), uintptr(unsafe.Pointer(unsafe.SliceData(requests))), uintptr(len(requests)))
+	runtime.KeepAlive(trials)
 	if status != 0 {
 		return fmt.Errorf("watch skills: %w", e.lastFailure())
 	}
 	return nil
 }
 
-// RunSkillTrial simulates each skill of the trial in effect on the variations where
-// trial.Activations shows that it activated, on all processor threads but one, and stores what it
-// changed against trial.Baselines. The other variations store no change. The outcomes of skill k
-// occupy the elements from k * len(trial.Variations) in variation order.
-func (e *Engine) RunSkillTrial(race PreparedRace, trial *SkillTrial, outcomes []SkillOutcome) error {
-	request := trial.request()
+// RunSkillTrials runs, for each trial, the races of each skill on the variations where the skill or
+// the tier that it replaces activated, and stores what each changed in that trial's outcomes:
+// len(SkillIds) runs of len(Variations), in variation order. The library runs every trial's races at
+// once, on the GPU when the machine has one.
+func (e *Engine) RunSkillTrials(race PreparedRace, trials []*SkillTrial, outcomes [][]SkillOutcome) error {
+	requests := make([]skillTrialRequest, len(trials))
+	outputs := make([]*SkillOutcome, len(trials))
+	for i, t := range trials {
+		requests[i] = t.request()
+		outputs[i] = unsafe.SliceData(outcomes[i])
+	}
 	status, _, _ := e.runSkillTrial.Call(
 		e.data,
 		uintptr(race),
-		uintptr(unsafe.Pointer(&request)),
-		uintptr(unsafe.Pointer(unsafe.SliceData(outcomes))),
+		uintptr(unsafe.Pointer(unsafe.SliceData(requests))),
+		uintptr(len(requests)),
+		uintptr(unsafe.Pointer(unsafe.SliceData(outputs))),
 	)
+	runtime.KeepAlive(trials)
+	runtime.KeepAlive(outcomes)
 	if status != 0 {
-		return fmt.Errorf("run skill trial: %w", e.lastFailure())
+		return fmt.Errorf("run skill trials: %w", e.lastFailure())
 	}
 	return nil
 }

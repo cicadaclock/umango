@@ -10,6 +10,11 @@ crate-type = ["cdylib"]
 [dependencies]
 uma_race_sim = { path = "../../uma-race-simulator" }
 
+[features]
+default = ["gpu"]
+# Skill trials on the GPU when the machine has a usable one (the simulator's gpu feature, Vulkan)
+gpu = ["uma_race_sim/gpu"]
+
 # Whole-program optimization: slower to build once, faster at every race
 [profile.release]
 lto = "fat"

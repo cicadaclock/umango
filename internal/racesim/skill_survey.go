@@ -306,9 +306,18 @@ func RunSkillSurvey(config *SkillSurveyConfig, stop *atomic.Bool, report func(Sk
 		}
 		trials[c] = survey.newCourseTrial(&whole, flags)
 		drawVariations(trials[c].trial.Variations, config, totalRate, rand.New(rand.NewPCG(seedSource, uint64(c))))
-		if err := config.Engine.WatchSkills(race, &trials[c].trial); err != nil {
-			return err
-		}
+	}
+	if stop.Load() {
+		return nil
+	}
+	watched := make([]*SkillTrial, len(trials))
+	for c := range trials {
+		watched[c] = &trials[c].trial
+	}
+	if err := config.Engine.WatchSkills(race, watched); err != nil {
+		return err
+	}
+	for c := range trials {
 		survey.addWatchingRaces(&trials[c])
 	}
 	state.PossibleSkills = survey.possibleSkillCount()
@@ -319,23 +328,29 @@ func RunSkillSurvey(config *SkillSurveyConfig, stop *atomic.Bool, report func(Sk
 
 	began := time.Now()
 	plannedRaces, racesDone := survey.expectedRaces(trials), 0
+	views := make([]SkillTrial, len(trials))
+	viewed := make([]*SkillTrial, len(trials))
+	outcomes := make([][]SkillOutcome, len(trials))
 	for batch := range SkillSurveyBatches {
-		for c := range trials {
-			if stop.Load() {
-				return nil
-			}
-			t := &trials[c]
-			view := t.batchView(batch)
-			if err := config.Engine.RunSkillTrial(race, &view, t.outcomes); err != nil {
-				return err
-			}
-			survey.addOutcomes(t)
-			racesDone += countRaces(view.Activations)
-			state.CourseRuns++
-			racesLeft := max(plannedRaces-racesDone, 0)
-			state.SecondsLeft = time.Since(began).Seconds() * float64(racesLeft) / float64(max(racesDone, 1))
-			report(state)
+		if stop.Load() {
+			return nil
 		}
+		for c := range trials {
+			views[c] = trials[c].batchView(batch)
+			viewed[c] = &views[c]
+			outcomes[c] = trials[c].outcomes
+		}
+		if err := config.Engine.RunSkillTrials(race, viewed, outcomes); err != nil {
+			return err
+		}
+		for c := range trials {
+			survey.addOutcomes(&trials[c])
+			racesDone += countRaces(views[c].Activations)
+		}
+		state.CourseRuns += len(trials)
+		racesLeft := max(plannedRaces-racesDone, 0)
+		state.SecondsLeft = time.Since(began).Seconds() * float64(racesLeft) / float64(max(racesDone, 1))
+		report(state)
 		survey.finishBatch()
 		if batch+1 == surveyFirstStageBatches {
 			survey.stopOutsideContenders(trials)

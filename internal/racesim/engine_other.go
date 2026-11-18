@@ -38,11 +38,11 @@ func (*Engine) PossibleSkills(PreparedRace, *SkillTrial, []uint8) error {
 }
 
 // WatchSkills reports that this platform cannot load the engine library
-func (*Engine) WatchSkills(PreparedRace, *SkillTrial) error {
+func (*Engine) WatchSkills(PreparedRace, []*SkillTrial) error {
 	return errUnsupported
 }
 
-// RunSkillTrial reports that this platform cannot load the engine library
-func (*Engine) RunSkillTrial(PreparedRace, *SkillTrial, []SkillOutcome) error {
+// RunSkillTrials reports that this platform cannot load the engine library
+func (*Engine) RunSkillTrials(PreparedRace, []*SkillTrial, [][]SkillOutcome) error {
 	return errUnsupported
 }

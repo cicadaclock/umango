@@ -7,7 +7,11 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::thread;
 
-use uma_race_sim::api::{Frame, HorseInput, RaceInput, SkillInput, event_kind, span_kind};
+#[cfg(feature = "gpu")]
+mod gpu_trials;
+
+use uma_race_sim::api::{Frame, HorseInput, HorseResult, RaceInput, SkillInput, event_kind, span_kind};
+use uma_race_sim::arena::{self, ArenaAllocator, ThreadArena};
 use uma_race_sim::data::{DataEra, GameData, corpus};
 use uma_race_sim::sim::defs::Phase;
 use uma_race_sim::sim::physics::{hp, stats};
@@ -15,8 +19,12 @@ use uma_race_sim::sim::race::{self, DT, Race};
 use uma_race_sim::sim::skill::{self, SkillManager};
 use uma_race_sim::sim::tick;
 
+/// Serves each simulated race from an arena of its worker thread, and everything else from the system heap.
+#[global_allocator]
+static ALLOCATOR: ArenaAllocator = ArenaAllocator;
+
 /// Version of this interface, checked by the application when it loads the library.
-const INTERFACE_VERSION: u32 = 6;
+const INTERFACE_VERSION: u32 = 7;
 
 /// HP that runs out within this many meters of the goal does not count as running out short of the goal.
 const HP_OUT_GOAL_MARGIN: f32 = 0.1;
@@ -321,6 +329,7 @@ pub unsafe extern "C" fn racesim_run(
                 .enumerate()
                 .map(|(worker, (seeds, outcomes))| {
                     scope.spawn(move || {
+                        let _arena = ThreadArena::attach();
                         let mut input = race.clone();
                         let mut spans = Vec::new();
                         let races = seeds.iter().zip(outcomes.chunks_mut(runners)).enumerate();
@@ -397,9 +406,30 @@ pub unsafe extern "C" fn racesim_possible_skills(
 /// `data` must come from `racesim_open` and `race` from `racesim_prepare_saved_race`. The arrays of `trial` must be
 /// readable or writable for their counts, and `score_rules` readable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn racesim_watch_skills(data: *const GameData, race: *const RaceInput, trial: *const SkillTrial) -> i32 {
+pub unsafe extern "C" fn racesim_watch_skill_trials(
+    data: *const GameData,
+    race: *const RaceInput,
+    trials: *const SkillTrial,
+    count: usize,
+) -> i32 {
     guarded(1, || {
-        let (data, base, trial) = unsafe { (&*data, &*race, &*trial) };
+        let (data, base) = unsafe { (&*data, &*race) };
+        let trials: Vec<&SkillTrial> = unsafe { std::slice::from_raw_parts(trials, count) }.iter().collect();
+        #[cfg(feature = "gpu")]
+        if gpu_trials::available(data) {
+            gpu_trials::watch_skills(data, base, &trials)?;
+            return Ok(0);
+        }
+        for trial in trials {
+            watch_skills(data, base, trial)?;
+        }
+        Ok(0)
+    })
+}
+
+/// The races of one trial that watch its skills, on the CPU.
+fn watch_skills(data: &GameData, base: &RaceInput, trial: &SkillTrial) -> Result<(), String> {
+    {
         let rules = unsafe { &*trial.score_rules };
         let (skill_count, variation_count) = (trial.skill_count, trial.variation_count);
         let skills = unsafe { std::slice::from_raw_parts(trial.skill_ids, skill_count) };
@@ -418,6 +448,8 @@ pub unsafe extern "C" fn racesim_watch_skills(data: *const GameData, race: *cons
                 horse.skills.extend(skills.iter().map(|&skill_id| SkillInput { skill_id, level: 1 }));
                 horse.muted_skills = skills.to_vec();
                 horse.observed_skills = skills.to_vec();
+                // SAFETY: The race ends with this closure, and the row and the baseline hold nothing of it.
+                let _scope = unsafe { arena::open_scope() };
                 let (race, positioning_score) = simulate_to_finish(&input, data, gate, rules);
                 row.fill(0);
                 for span in race.recorder.skill_spans.iter().filter(|span| span.horse == gate) {
@@ -434,8 +466,8 @@ pub unsafe extern "C" fn racesim_watch_skills(data: *const GameData, race: *cons
                 };
             },
         )?;
-        Ok(0)
-    })
+        Ok(())
+    }
 }
 
 /// For each skill of the trial and each variation stored by `racesim_watch_skills` in which the skill or the tier that
@@ -450,14 +482,36 @@ pub unsafe extern "C" fn racesim_watch_skills(data: *const GameData, race: *cons
 /// readable for their counts and `score_rules` readable. `outcomes` must be writable for
 /// `skill_count * variation_count` elements.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn racesim_run_skill_trial(
+pub unsafe extern "C" fn racesim_run_skill_trials(
     data: *const GameData,
     race: *const RaceInput,
-    trial: *const SkillTrial,
-    outcomes: *mut SkillOutcome,
+    trials: *const SkillTrial,
+    count: usize,
+    outcomes: *const *mut SkillOutcome,
 ) -> i32 {
     guarded(1, || {
-        let (data, base, trial) = unsafe { (&*data, &*race, &*trial) };
+        let (data, base) = unsafe { (&*data, &*race) };
+        let trials: Vec<&SkillTrial> = unsafe { std::slice::from_raw_parts(trials, count) }.iter().collect();
+        let mut outputs: Vec<&mut [SkillOutcome]> = unsafe { std::slice::from_raw_parts(outcomes, count) }
+            .iter()
+            .zip(&trials)
+            .map(|(&at, trial)| unsafe { std::slice::from_raw_parts_mut(at, trial.skill_count * trial.variation_count) })
+            .collect();
+        #[cfg(feature = "gpu")]
+        if gpu_trials::available(data) {
+            gpu_trials::run_skill_trials(data, base, &trials, &mut outputs)?;
+            return Ok(0);
+        }
+        for (trial, output) in trials.into_iter().zip(outputs) {
+            run_skill_trial(data, base, trial, output)?;
+        }
+        Ok(0)
+    })
+}
+
+/// The skill races of one trial, on the CPU.
+fn run_skill_trial(data: &GameData, base: &RaceInput, trial: &SkillTrial, outcomes: &mut [SkillOutcome]) -> Result<(), String> {
+    {
         let rules = unsafe { &*trial.score_rules };
         let (skill_count, variation_count) = (trial.skill_count, trial.variation_count);
         let skills = unsafe { std::slice::from_raw_parts(trial.skill_ids, skill_count) };
@@ -465,7 +519,6 @@ pub unsafe extern "C" fn racesim_run_skill_trial(
         let variations = unsafe { std::slice::from_raw_parts(trial.variations, variation_count) };
         let baselines = unsafe { std::slice::from_raw_parts(trial.baselines, variation_count) };
         let activations = unsafe { std::slice::from_raw_parts(trial.activations, skill_count * variation_count) };
-        let outcomes = unsafe { std::slice::from_raw_parts_mut(outcomes, skill_count * variation_count) };
         let races: Vec<_> = variations.iter().map(|variation| varied_race(base, trial, variation)).collect();
         let can_share: Vec<_> = skills.iter().map(|&id| skill::stays_baseline_until_first_effect(data, base, trial.runner, id)).collect();
         let mut shared_races: Vec<_> = races.iter().map(|_| None).collect();
@@ -495,8 +548,34 @@ pub unsafe extern "C" fn racesim_run_skill_trial(
                 }
             },
         )?;
-        Ok(0)
-    })
+        Ok(())
+    }
+}
+
+/// The arrays of a trial, which the application holds.
+struct TrialParts<'t> {
+    skills: &'t [i32],
+    replaced: &'t [i32],
+    variations: &'t [RaceVariation],
+    baselines: &'t [BaselineOutcome],
+    activations: &'t [u8],
+}
+
+/// Returns the arrays of a trial.
+///
+/// # Safety
+/// The arrays of `trial` must be readable for their counts.
+unsafe fn trial_parts(trial: &SkillTrial) -> TrialParts<'_> {
+    let (skill_count, variation_count) = (trial.skill_count, trial.variation_count);
+    unsafe {
+        TrialParts {
+            skills: std::slice::from_raw_parts(trial.skill_ids, skill_count),
+            replaced: std::slice::from_raw_parts(trial.replaced_skill_ids, skill_count),
+            variations: std::slice::from_raw_parts(trial.variations, variation_count),
+            baselines: std::slice::from_raw_parts(trial.baselines, variation_count),
+            activations: std::slice::from_raw_parts(trial.activations, skill_count * variation_count),
+        }
+    }
 }
 
 /// Returns the race of a variation on the trial's course and the gate of the runner under test.
@@ -615,18 +694,21 @@ fn run_skill_race(
     horse.skills.push(SkillInput { skill_id, level: 1 });
     horse.observed_skills.push(skill_id);
     horse.muted_skills.push(replaced_id);
-    let (race, positioning_score) = match stop {
-        Some(stop) => {
-            let mut race = stop.race.clone();
-            race.input = input;
-            let watched = skill::find_skill(&stop.watchers, skill_id).expect("a stop holds the skills that continue from it");
-            race.horses[gate].skill_manager.adopt_observed_skill(&stop.watchers, watched);
-            finish_race(race, input, gate, rules, stop.progress)
-        }
-        None => finish_race(started_race(input, data), input, gate, rules, PositioningProgress::default()),
+    let (score, finish_order) = {
+        // SAFETY: The race ends with this block, and the stop and the input are older than the scope.
+        let _scope = unsafe { arena::open_scope() };
+        let (race, positioning_score) = match stop {
+            Some(stop) => {
+                let mut race = stop.race.clone();
+                race.input = input;
+                let watched = skill::find_skill(&stop.watchers, skill_id).expect("a stop holds the skills that continue from it");
+                race.horses[gate].skill_manager.adopt_observed_skill(&stop.watchers, watched);
+                finish_race(race, input, gate, rules, stop.progress)
+            }
+            None => finish_race(started_race(input, data), input, gate, rules, PositioningProgress::default()),
+        };
+        (positioning_score + race_score(&race, input, gate, rules), race.recorder.results[gate].finish_order)
     };
-    let (score, finish_order) = (positioning_score + race_score(&race, input, gate, rules), race.recorder.results[gate].finish_order);
-    drop(race);
     let horse = &mut input.horses[gate];
     horse.skills.pop();
     horse.observed_skills.clear();
@@ -695,9 +777,38 @@ fn is_ahead_of_same_style(race: &Race, input: &RaceInput, gate: usize) -> bool {
 /// Returns the team trial score before bonuses of the runner at `gate` in a finished race, without the score for being
 /// ahead going into each phase. The activations of a muted skill do not score.
 fn race_score(race: &Race, input: &RaceInput, gate: usize, rules: &ScoreRules) -> i32 {
-    let results = &race.recorder.results;
-    let result = &results[gate];
-    let entry = &input.horses[gate];
+    let spans = race.recorder.spans.iter().filter(|span| span.horse == gate && span.kind == span_kind::RUSHED);
+    let record = RunnerRecord {
+        results: &race.recorder.results,
+        gate,
+        border_time: race.info.border_time_scaled,
+        rushed_seconds: spans.map(|span| span.end - span.start).sum(),
+    };
+    let events = race.recorder.events.iter().filter(|event| event.kind == event_kind::SKILL && event.params[0] == gate as i32);
+    team_trial_score(&record, &input.horses[gate], rules, race.data, events.map(|event| (event.params[1], 1)))
+}
+
+/// What a finished race recorded of the runner at `gate` that its team trial score reads.
+struct RunnerRecord<'r> {
+    results: &'r [HorseResult],
+    gate: usize,
+    /// The race's standard course time.
+    border_time: f32,
+    /// The total length of the runner's rushed spans.
+    rushed_seconds: f32,
+}
+
+/// Returns the team trial score before bonuses of a runner, without the score for being ahead going into each phase.
+/// `skill_events` holds skill ids with their number of skill events; the activations of a muted skill do not score.
+fn team_trial_score(
+    record: &RunnerRecord,
+    entry: &HorseInput,
+    rules: &ScoreRules,
+    data: &GameData,
+    skill_events: impl Iterator<Item = (i32, u32)>,
+) -> i32 {
+    let results = record.results;
+    let result = &results[record.gate];
     let mut score = rules.place.get(result.finish_order as usize).copied().unwrap_or(0);
     if result.finish_order == 0 {
         let lengths = results.iter().find(|r| r.finish_order == 1).map_or(0.0, |r| r.finish_diff_time * LENGTHS_PER_SECOND);
@@ -708,30 +819,23 @@ fn race_score(race: &Race, input: &RaceInput, gate: usize, rules: &ScoreRules) -
         score += rules.long_shot;
     }
     // The game compares with the standard course time rounded up to a tenth of a second
-    let standard_tenths = (race.info.border_time_scaled as f64 * 10.0).ceil();
+    let standard_tenths = (record.border_time as f64 * 10.0).ceil();
     let tenths_under = (standard_tenths - result.finish_time_scaled as f64 * 10.0).floor() as i32;
     if tenths_under > 0 {
         score += rules.target_time[tenths_under.min(LAST_TARGET_TIME_BRACKET) as usize];
     }
-    let spans = race.recorder.spans.iter().filter(|span| span.horse == gate && span.kind == span_kind::RUSHED);
-    let rushed_seconds: f32 = spans.map(|span| span.end - span.start).sum();
-    if rushed_seconds > 0.0 {
+    if record.rushed_seconds > 0.0 {
         // The first second of a rush does not count
-        score += rules.rushed + rules.rushed_per_second * (rushed_seconds as i32 - 1).max(0);
+        score += rules.rushed + rules.rushed_per_second * (record.rushed_seconds as i32 - 1).max(0);
     }
     if result.start_delay_time < STRONG_START_DELAY {
         score += rules.strong_start;
     }
-    score + skill_score(race, entry, gate, rules)
-}
-
-/// Returns the score for the skill activations of the runner at `gate`.
-fn skill_score(race: &Race, entry: &HorseInput, gate: usize, rules: &ScoreRules) -> i32 {
-    let events = race.recorder.events.iter().filter(|event| event.kind == event_kind::SKILL && event.params[0] == gate as i32);
-    events
-        .map(|event| event.params[1])
-        .filter(|skill_id| !entry.muted_skills.contains(skill_id))
-        .map(|skill_id| match race.data.skills.get(&skill_id).map_or(0, |skill| skill.rarity) {
+    let skill_score = |(skill_id, events): (i32, u32)| -> i32 {
+        if entry.muted_skills.contains(&skill_id) {
+            return 0;
+        }
+        let each = match data.skills.get(&skill_id).map_or(0, |skill| skill.rarity) {
             RARITY_NORMAL => rules.normal_skill,
             RARITY_RARE => rules.rare_skill,
             rarity if rarity >= RARITY_FIRST_UNIQUE => {
@@ -739,8 +843,10 @@ fn skill_score(race: &Race, entry: &HorseInput, gate: usize, rules: &ScoreRules)
                 rules.unique_skill[(rarity - RARITY_FIRST_UNIQUE) as usize][(level - 1) as usize]
             }
             _ => 0,
-        })
-        .sum()
+        };
+        each * events as i32
+    };
+    score + skill_events.map(skill_score).sum::<i32>()
 }
 
 /// Applies `work` to each item on all processor threads but one, each thread with its own state from `state`.
@@ -755,6 +861,7 @@ fn for_each_on_threads<T: Send, S>(
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 scope.spawn(|| {
+                    let _arena = ThreadArena::attach();
                     let mut thread_state = state();
                     loop {
                         let next = queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).next();
@@ -780,6 +887,8 @@ fn run_race(
     spans: &mut Vec<SkillSpan>,
 ) {
     outcomes.fill(RunnerOutcome::default());
+    // SAFETY: The race ends with this function, and the spans are stored outside the scope.
+    let _scope = unsafe { arena::open_scope() };
     let mut race = race::init(input, data);
     tick::start(&mut race);
     loop {
@@ -793,7 +902,7 @@ fn run_race(
     store_result(&race, outcomes);
     store_mode_times(&race, outcomes);
     store_finish_gaps(&race, outcomes);
-    store_skill_spans(&race, race_index, spans);
+    arena::outside(|| store_skill_spans(&race, race_index, spans));
 }
 
 /// Adds the step to the values that the race result does not hold. A runner counts from the opening of its gate
