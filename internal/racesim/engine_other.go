@@ -33,7 +33,7 @@ func (*Engine) Run(PreparedRace, []int32, []RunnerOutcome) ([]SkillSpan, error) 
 }
 
 // PossibleSkills reports that this platform cannot load the engine library
-func (*Engine) PossibleSkills(PreparedRace, *SkillTrial, []uint8) error {
+func (*Engine) PossibleSkills(PreparedRace, *SkillBatch, []uint8) error {
 	return errUnsupported
 }
 
@@ -42,12 +42,7 @@ func (*Engine) RunsSkillTrialsOnGpu() bool {
 	return false
 }
 
-// WatchSkills reports that this platform cannot load the engine library
-func (*Engine) WatchSkills(PreparedRace, []*SkillTrial) error {
-	return errUnsupported
-}
-
-// RunSkillTrials reports that this platform cannot load the engine library
-func (*Engine) RunSkillTrials(PreparedRace, []*SkillTrial, [][]SkillOutcome) error {
-	return errUnsupported
+// RunSkillBatch reports that this platform cannot load the engine library
+func (*Engine) RunSkillBatch(PreparedRace, *SkillBatch, []SkillTally) (SkillBatchResult, error) {
+	return SkillBatchResult{}, errUnsupported
 }

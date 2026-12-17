@@ -13,7 +13,7 @@ import (
 
 const (
 	// Interface version of the engine library that this package calls
-	interfaceVersion = 8
+	interfaceVersion = 9
 	// Longest failure text that this package reads from the library
 	errorTextCapacity = 1024
 )
@@ -25,37 +25,61 @@ type Engine struct {
 	// Game data that the library holds
 	data uintptr
 
-	prepare, release, run, releaseSkillSpans, possibleSkills, skillTrialsUseGpu, watchSkills, runSkillTrial, lastError *syscall.LazyProc
+	prepare, release, run, releaseSkillSpans, possibleSkills, skillTrialsUseGpu, runSkillBatch, lastError *syscall.LazyProc
 }
 
-// skillTrialRequest is a SkillTrial in the layout of the library's SkillTrial
-type skillTrialRequest struct {
-	runner                      uintptr
-	courseSetId, raceInstanceId int32
-	skillIds, replacedSkillIds  *int32
-	skillCount                  uintptr
-	variations                  *RaceVariation
-	variationCount              uintptr
-	scoreRules                  *ScoreRules
-	baselines                   *BaselineOutcome
-	activations                 *uint8
+// skillLobbyRequest is a SkillLobby in the layout of the library's SkillLobby
+type skillLobbyRequest struct {
+	courseSetId, raceInstanceId, season, weather, groundCondition int32
+	gateOrder                                                     [MaxRunners]uint8
+	seeds                                                         *int32
+	seedCount                                                     uintptr
 }
 
-// request returns the trial in the layout of the library
-func (t *SkillTrial) request() skillTrialRequest {
-	return skillTrialRequest{
-		runner:           uintptr(t.Runner),
-		courseSetId:      t.CourseSetId,
-		raceInstanceId:   t.RaceInstanceId,
-		skillIds:         unsafe.SliceData(t.SkillIds),
-		replacedSkillIds: unsafe.SliceData(t.ReplacedSkillIds),
-		skillCount:       uintptr(len(t.SkillIds)),
-		variations:       unsafe.SliceData(t.Variations),
-		variationCount:   uintptr(len(t.Variations)),
-		scoreRules:       t.Rules,
-		baselines:        unsafe.SliceData(t.Baselines),
-		activations:      unsafe.SliceData(t.Activations),
+// skillBatchRequest is a SkillBatch in the layout of the library's SkillBatch
+type skillBatchRequest struct {
+	runner                     uintptr
+	skillIds, replacedSkillIds *int32
+	skillCount                 uintptr
+	lobbies                    *skillLobbyRequest
+	lobbyCount                 uintptr
+	scoreRules                 *ScoreRules
+}
+
+// skillBatchOutput is what the library stores for one skill batch, in the layout of its SkillBatchOutput
+type skillBatchOutput struct {
+	baselineScore  int64
+	baselineWins   int64
+	racesSimulated uint64
+	tallies        *SkillTally
+}
+
+// request builds the library layout for a SkillBatch along with the backing lobby request slice
+func (b *SkillBatch) request() (skillBatchRequest, []skillLobbyRequest) {
+	lobbies := make([]skillLobbyRequest, len(b.Lobbies))
+	for i := range b.Lobbies {
+		l := &b.Lobbies[i]
+		lobbies[i] = skillLobbyRequest{
+			courseSetId:     l.CourseSetId,
+			raceInstanceId:  l.RaceInstanceId,
+			season:          l.Season,
+			weather:         l.Weather,
+			groundCondition: l.GroundCondition,
+			gateOrder:       l.GateOrder,
+			seeds:           unsafe.SliceData(l.Seeds),
+			seedCount:       uintptr(len(l.Seeds)),
+		}
 	}
+	req := skillBatchRequest{
+		runner:           uintptr(b.Runner),
+		skillIds:         unsafe.SliceData(b.SkillIds),
+		replacedSkillIds: unsafe.SliceData(b.ReplacedSkillIds),
+		skillCount:       uintptr(len(b.SkillIds)),
+		lobbies:          unsafe.SliceData(lobbies),
+		lobbyCount:       uintptr(len(lobbies)),
+		scoreRules:       b.Rules,
+	}
+	return req, lobbies
 }
 
 // trialOutput is what the library stores for one run, in the layout of its TrialOutput
@@ -84,13 +108,12 @@ func Open(files Files) (*Engine, error) {
 		releaseSkillSpans: library.NewProc("racesim_release_skill_spans"),
 		possibleSkills:    library.NewProc("racesim_possible_skills"),
 		skillTrialsUseGpu: library.NewProc("racesim_skill_trials_use_gpu"),
-		watchSkills:       library.NewProc("racesim_watch_skill_trials"),
-		runSkillTrial:     library.NewProc("racesim_run_skill_trials"),
+		runSkillBatch:     library.NewProc("racesim_run_skill_batch"),
 		lastError:         library.NewProc("racesim_last_error"),
 	}
 	procs := [...]*syscall.LazyProc{
-		version, open, e.prepare, e.release, e.run, e.releaseSkillSpans, e.possibleSkills, e.skillTrialsUseGpu, e.watchSkills,
-		e.runSkillTrial, e.lastError,
+		version, open, e.prepare, e.release, e.run, e.releaseSkillSpans, e.possibleSkills, e.skillTrialsUseGpu,
+		e.runSkillBatch, e.lastError,
 	}
 	for _, proc := range procs {
 		if err := proc.Find(); err != nil {
@@ -156,68 +179,54 @@ func (e *Engine) Run(race PreparedRace, seeds []int32, outcomes []RunnerOutcome)
 	return slices.Clone(unsafe.Slice(output.skillSpans, output.skillSpanCount)), nil
 }
 
-// PossibleSkills sets each element of possible, which holds one element per skill of the trial, to
-// 1 when that skill can activate for the runner on the trial's course under any of the trial's
-// variations, otherwise 0. Skills count as unable to activate only when a fixed fact of the race
-// rules them out, such as the course, the ground or the running style.
-func (e *Engine) PossibleSkills(race PreparedRace, trial *SkillTrial, possible []uint8) error {
-	request := trial.request()
+// PossibleSkills sets each element of possible, which holds one element per skill of the batch, to
+// 1 when that skill can activate for the runner under any lobby of the batch, otherwise 0. Skills
+// count as unable to activate only when a fixed fact of the race rules them out, such as the
+// course, the ground, the condition or the running style.
+func (e *Engine) PossibleSkills(race PreparedRace, batch *SkillBatch, possible []uint8) error {
+	req, lobbies := batch.request()
 	status, _, _ := e.possibleSkills.Call(
 		e.data,
 		uintptr(race),
-		uintptr(unsafe.Pointer(&request)),
+		uintptr(unsafe.Pointer(&req)),
 		uintptr(unsafe.Pointer(unsafe.SliceData(possible))),
 	)
+	runtime.KeepAlive(batch)
+	runtime.KeepAlive(lobbies)
 	if status != 0 {
 		return fmt.Errorf("find possible skills: %w", e.lastFailure())
 	}
 	return nil
 }
 
-// RunsSkillTrialsOnGpu returns whether RunSkillTrials runs its races on the GPU. The first call
+// RunsSkillTrialsOnGpu returns whether RunSkillBatch runs its races on the GPU. The first call
 // builds the GPU kernels.
 func (e *Engine) RunsSkillTrialsOnGpu() bool {
 	usesGpu, _, _ := e.skillTrialsUseGpu.Call(e.data)
 	return usesGpu != 0
 }
 
-// WatchSkills runs, for each trial, one race per variation with every skill of the trial watching,
-// and stores each trial's baselines and activation flags. The library runs these races on the CPU.
-func (e *Engine) WatchSkills(race PreparedRace, trials []*SkillTrial) error {
-	requests := make([]skillTrialRequest, len(trials))
-	for i, t := range trials {
-		requests[i] = t.request()
-	}
-	status, _, _ := e.watchSkills.Call(e.data, uintptr(race), uintptr(unsafe.Pointer(unsafe.SliceData(requests))), uintptr(len(requests)))
-	runtime.KeepAlive(trials)
-	if status != 0 {
-		return fmt.Errorf("watch skills: %w", e.lastFailure())
-	}
-	return nil
-}
-
-// RunSkillTrials runs, for each trial, the races of each skill on the variations where the skill or
-// the tier that it replaces activated, and stores what each changed in that trial's outcomes:
-// len(SkillIds) runs of len(Variations), in variation order. On the GPU the library runs every
-// trial's races at once.
-func (e *Engine) RunSkillTrials(race PreparedRace, trials []*SkillTrial, outcomes [][]SkillOutcome) error {
-	requests := make([]skillTrialRequest, len(trials))
-	outputs := make([]*SkillOutcome, len(trials))
-	for i, t := range trials {
-		requests[i] = t.request()
-		outputs[i] = unsafe.SliceData(outcomes[i])
-	}
-	status, _, _ := e.runSkillTrial.Call(
+// RunSkillBatch simulates the baseline races and every statically active candidate skill for each
+// lobby of the batch, storing the accumulated per-skill tallies in tallies and returning the
+// baseline score sum, baseline win count and total races simulated.
+func (e *Engine) RunSkillBatch(race PreparedRace, batch *SkillBatch, tallies []SkillTally) (SkillBatchResult, error) {
+	req, lobbies := batch.request()
+	out := skillBatchOutput{tallies: unsafe.SliceData(tallies)}
+	status, _, _ := e.runSkillBatch.Call(
 		e.data,
 		uintptr(race),
-		uintptr(unsafe.Pointer(unsafe.SliceData(requests))),
-		uintptr(len(requests)),
-		uintptr(unsafe.Pointer(unsafe.SliceData(outputs))),
+		uintptr(unsafe.Pointer(&req)),
+		uintptr(unsafe.Pointer(&out)),
 	)
-	runtime.KeepAlive(trials)
-	runtime.KeepAlive(outcomes)
+	runtime.KeepAlive(batch)
+	runtime.KeepAlive(lobbies)
+	runtime.KeepAlive(tallies)
 	if status != 0 {
-		return fmt.Errorf("run skill trials: %w", e.lastFailure())
+		return SkillBatchResult{}, fmt.Errorf("run skill batch: %w", e.lastFailure())
 	}
-	return nil
+	return SkillBatchResult{
+		BaselineScore:  out.baselineScore,
+		BaselineWins:   out.baselineWins,
+		RacesSimulated: int(out.racesSimulated),
+	}, nil
 }
