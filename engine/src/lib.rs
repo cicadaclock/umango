@@ -24,7 +24,7 @@ use uma_race_sim::sim::tick;
 static ALLOCATOR: ArenaAllocator = ArenaAllocator;
 
 /// Version of this interface, checked by the application when it loads the library.
-const INTERFACE_VERSION: u32 = 8;
+const INTERFACE_VERSION: u32 = 9;
 
 /// HP that runs out within this many meters of the goal does not count as running out short of the goal.
 const HP_OUT_GOAL_MARGIN: f32 = 0.1;
@@ -33,22 +33,24 @@ const HP_OUT_GOAL_MARGIN: f32 = 0.1;
 const MAX_RUNNERS: usize = 18;
 
 /// Lengths per second of the time between two finishers.
-const LENGTHS_PER_SECOND: f32 = 6.0;
+pub(crate) const LENGTHS_PER_SECOND: f32 = 6.0;
 
 /// Upper limit in lengths of each winning margin that scores, from Nose upward. A wider margin is a Distance.
-const MARGIN_LENGTH_LIMITS: [f32; 20] =
+pub(crate) const MARGIN_LENGTH_LIMITS: [f32; 20] =
     [0.08, 0.16, 0.32, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
 
 /// Start delay in seconds below which a start counts as a strong start.
-const STRONG_START_DELAY: f32 = 0.02;
+pub(crate) const STRONG_START_DELAY: f32 = 0.02;
 
 /// Target time brackets, each 0.1 second wide, of which the last holds every faster time.
-const LAST_TARGET_TIME_BRACKET: i32 = 20;
+pub(crate) const LAST_TARGET_TIME_BRACKET: i32 = 20;
 
-/// Rarity of a normal skill and of a rare skill. Higher rarities are unique skills.
+/// Rarity of a normal skill, rare skill, unique skills (3..=5), and evolved skills (6).
 const RARITY_NORMAL: i32 = 1;
 const RARITY_RARE: i32 = 2;
 const RARITY_FIRST_UNIQUE: i32 = 3;
+const RARITY_LAST_UNIQUE: i32 = 5;
+const RARITY_EVOLVED: i32 = 6;
 
 /// Steps between two stops of a shared race. Closer stops skip more of each skill race and cost more to keep.
 const STOP_INTERVAL_STEPS: u32 = 64;
@@ -129,11 +131,12 @@ pub struct TrialOutput {
     skill_span_count: usize,
 }
 
-/// The seed, conditions and gates of one race of a skill trial. The application holds the same layout.
+/// One base lobby (course, conditions, gate order) and its race seeds. The application holds the same layout.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct RaceVariation {
-    seed: i32,
+pub struct SkillLobby {
+    course_set_id: i32,
+    race_instance_id: i32,
     /// 1 Spring, 2 Summer, 3 Fall, 4 Winter, 5 Cherry Blossom.
     season: i32,
     /// 1 Sunny, 2 Cloudy, 3 Rainy, 4 Snow.
@@ -142,73 +145,103 @@ pub struct RaceVariation {
     ground_condition: i32,
     /// Index in the saved race of the runner at each gate.
     gate_order: [u8; MAX_RUNNERS],
+    seeds: *const i32,
+    seed_count: usize,
 }
 
 /// The base scores of a team trial race, from team_stadium_raw_score. The application holds the same layout.
 #[repr(C)]
 pub struct ScoreRules {
     /// By finish order, counted from 0.
-    place: [i32; 12],
+    pub(crate) place: [i32; 12],
     /// By the index in `MARGIN_LENGTH_LIMITS` of the winning margin, then Distance.
-    margin: [i32; 21],
+    pub(crate) margin: [i32; 21],
     /// By the number of tenths of a second under the standard course time.
-    target_time: [i32; 21],
-    /// By rarity from the first unique rarity, then by skill level from 1.
-    unique_skill: [[i32; 10]; 3],
-    rare_skill: i32,
-    normal_skill: i32,
-    long_shot: i32,
+    pub(crate) target_time: [i32; 21],
+    /// By rarity from the first unique rarity (3..=5), then by skill level from 1.
+    pub(crate) unique_skill: [[i32; 10]; 3],
+    pub(crate) evolved_skill: i32,
+    pub(crate) rare_skill: i32,
+    pub(crate) normal_skill: i32,
+    pub(crate) long_shot: i32,
     /// A long shot finishes within this place, counted from 1.
-    long_shot_place: i32,
+    pub(crate) long_shot_place: i32,
     /// A long shot is this favorite or lower.
-    long_shot_popularity: i32,
-    rushed: i32,
-    rushed_per_second: i32,
-    strong_start: i32,
+    pub(crate) long_shot_popularity: i32,
+    pub(crate) rushed: i32,
+    pub(crate) rushed_per_second: i32,
+    pub(crate) strong_start: i32,
     /// Ahead of all runners of the same running style going into the mid-race and going into the late race.
-    positioning: [i32; 2],
+    pub(crate) positioning: [i32; 2],
 }
 
-/// The runner, course, skills and races of a skill trial. The application holds the same layout.
+/// One batch of lobbies and candidate skills of a skill survey. The application holds the same layout.
 #[repr(C)]
-pub struct SkillTrial {
+pub struct SkillBatch {
     /// Index in the saved race of the runner under test.
     runner: usize,
-    course_set_id: i32,
-    race_instance_id: i32,
-    /// In ascending order.
+    /// Candidate skills, in ascending order.
     skill_ids: *const i32,
     /// For each skill, the lower tier that the runner owns and the skill would replace, otherwise 0.
     replaced_skill_ids: *const i32,
     skill_count: usize,
-    variations: *const RaceVariation,
-    variation_count: usize,
+    /// Base lobbies to run (ordered by course distance ascending).
+    lobbies: *const SkillLobby,
+    lobby_count: usize,
     score_rules: *const ScoreRules,
-    /// One per variation, written by `racesim_watch_skills` and read by `racesim_run_skill_trial`.
-    baselines: *mut BaselineOutcome,
-    /// Activation flags, `skill_count` per variation, written by `racesim_watch_skills` and read by
-    /// `racesim_run_skill_trial`.
-    activations: *mut u8,
 }
 
-/// What the runner under test did in one race with no added skill. The application holds the same layout.
+/// Accumulated results of one candidate skill across a batch of lobbies. The application holds the same layout.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub struct BaselineOutcome {
+pub struct SkillTally {
+    /// Races in which the skill activated (at least one effect span).
+    pub(crate) activations: i64,
+    /// Sum of win changes against the baseline (1 won, -1 lost a win, 0 unchanged).
+    pub(crate) win_delta: i64,
+    /// Sum of team trial score changes before bonuses against the baseline.
+    pub(crate) score_delta: i64,
+}
+
+/// Accumulated baseline and per-skill results of `racesim_run_skill_batch`. The application holds the same layout.
+#[repr(C)]
+pub struct SkillBatchOutput {
+    baseline_score: i64,
+    baseline_wins: i64,
+    races_simulated: u64,
+    /// Writable array of `skill_count` tallies.
+    tallies: *mut SkillTally,
+}
+
+/// What the runner under test did in one race with no added skill.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BaselineOutcome {
     /// Team trial score before bonuses.
-    score: i32,
+    pub(crate) score: i32,
     /// Finish order, counted from 0.
-    finish_order: i32,
+    pub(crate) finish_order: i32,
 }
 
-/// What one added skill changed in one race, against the baseline of that race. The application holds the same layout.
-#[repr(C)]
+/// What one added skill changed in one race, against the baseline of that race.
 #[derive(Clone, Copy, Default)]
-pub struct SkillOutcome {
+struct SkillOutcome {
     /// 1 when the skill won the race, -1 when it lost a won race, otherwise 0.
     win_delta: i32,
     /// Change of the team trial score before bonuses.
     score_delta: i32,
+}
+
+/// A prepared base lobby with its static course facts and the subset of candidate skills that can activate on it.
+pub(crate) struct PreparedLobby {
+    pub(crate) input: RaceInput,
+    pub(crate) gate: usize,
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) distance: i32,
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) border_time: f32,
+    pub(crate) seeds: Vec<i32>,
+    /// Indices into `skill_ids` / `replaced_skill_ids` that can activate on this specific lobby.
+    pub(crate) active_skills: Vec<usize>,
 }
 
 /// Returns the text of a panic.
@@ -364,42 +397,58 @@ pub unsafe extern "C" fn racesim_release_skill_spans(spans: *mut SkillSpan, coun
     drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(spans, count)) });
 }
 
-/// Stores 1 for each skill of a trial that can activate for the runner on the trial's course under any of the trial's
-/// variations, otherwise 0. A skill counts as unable to activate only when a fixed fact of the race rules it out, such
-/// as the course, the ground or the running style. Returns 0 on success.
+/// Stores 1 for each skill of a batch that can activate for the runner under any lobby of `batch`, otherwise 0.
+/// A skill counts as unable to activate only when a fixed fact of the race rules it out, such as the course, the
+/// ground, the condition or the running style. Returns 0 on success.
 ///
 /// # Safety
-/// `data` must come from `racesim_open` and `race` from `racesim_prepare_saved_race`. The arrays of `trial` must be
+/// `data` must come from `racesim_open` and `race` from `racesim_prepare_saved_race`. The arrays of `batch` must be
 /// readable for their counts, and `possible` writable for `skill_count` elements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn racesim_possible_skills(
     data: *const GameData,
     race: *const RaceInput,
-    trial: *const SkillTrial,
+    batch: *const SkillBatch,
     possible: *mut u8,
 ) -> i32 {
     guarded(1, || {
-        let (data, base, trial) = unsafe { (&*data, &*race, &*trial) };
-        let skills = unsafe { std::slice::from_raw_parts(trial.skill_ids, trial.skill_count) };
-        let variations = unsafe { std::slice::from_raw_parts(trial.variations, trial.variation_count) };
-        let possible = unsafe { std::slice::from_raw_parts_mut(possible, trial.skill_count) };
+        let (data, base, batch) = unsafe { (&*data, &*race, &*batch) };
+        let skills = unsafe { std::slice::from_raw_parts(batch.skill_ids, batch.skill_count) };
+        let lobbies = unsafe { std::slice::from_raw_parts(batch.lobbies, batch.lobby_count) };
+        let possible = unsafe { std::slice::from_raw_parts_mut(possible, batch.skill_count) };
         possible.fill(0);
-        for variation in variations {
-            let (input, gate) = varied_race(base, trial, variation);
-            // The check draws from the generator of its race, so that race is not run
-            let mut unused_race = race::init(&input, data);
-            for (flag, &skill_id) in possible.iter_mut().zip(skills) {
-                if *flag == 0 && !skill::never_activates(&mut unused_race, gate, skill_id) {
-                    *flag = 1;
+        if skills.is_empty() || lobbies.is_empty() {
+            return Ok(0);
+        }
+        let prepared: Vec<(RaceInput, usize)> =
+            lobbies.iter().map(|lobby| varied_lobby(base, batch.runner, lobby)).collect();
+        let atomic_flags: Vec<std::sync::atomic::AtomicU8> =
+            (0..skills.len()).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
+        for_each_on_threads(
+            prepared.into_iter(),
+            || (),
+            |_, (input, gate)| {
+                // SAFETY: `unused_race` ends with this closure.
+                let _scope = unsafe { arena::open_scope() };
+                let mut unused_race = race::init(&input, data);
+                for (flag, &skill_id) in atomic_flags.iter().zip(skills) {
+                    if flag.load(std::sync::atomic::Ordering::Relaxed) == 0
+                        && !skill::never_activates(&mut unused_race, gate, skill_id)
+                    {
+                        flag.store(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
-            }
+            },
+        )?;
+        for (dst, src) in possible.iter_mut().zip(&atomic_flags) {
+            *dst = src.load(std::sync::atomic::Ordering::Relaxed);
         }
         Ok(0)
     })
 }
 
-/// Returns 1 when `racesim_run_skill_trials` runs its races on the GPU, otherwise 0. The first call builds the GPU
-/// kernels. A GPU call takes nearly the same time for few races as for many, so its caller should pass many at once.
+/// Returns 1 when `racesim_run_skill_batch` runs its races on the GPU, otherwise 0. The first call builds the GPU
+/// kernels.
 ///
 /// # Safety
 /// `data` must come from `racesim_open`.
@@ -416,201 +465,274 @@ pub unsafe extern "C" fn racesim_skill_trials_use_gpu(data: *const GameData) -> 
     })
 }
 
-/// Simulates one race per variation with every skill of the trial silently watching, which is the baseline race bit for
-/// bit, and stores the baseline of each variation and which skills activated. These races run on the CPU on every
-/// device: each carries every candidate skill, too large a program for the GPU to run few of them quickly. Leaves one
-/// processor thread free for the window. Returns 0 on success. One caller at a time may use the race. The data is read
-/// only.
+/// Runs the baseline races and every statically active candidate skill for every lobby of `batch`, storing the
+/// accumulated baseline and per-skill tallies in `output`. Uses GPU V2 (`GpuInitializer` + Wave32 `Runner`) when
+/// available, falling back to CPU threads otherwise. Returns 0 on success.
 ///
 /// # Safety
-/// `data` must come from `racesim_open` and `race` from `racesim_prepare_saved_race`. The arrays of `trial` must be
-/// readable or writable for their counts, and `score_rules` readable.
+/// `data` must come from `racesim_open` and `race` from `racesim_prepare_saved_race`. The arrays of `batch` and
+/// `batch.score_rules` must be readable for their counts, and `output.tallies` writable for `skill_count` elements.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn racesim_watch_skill_trials(
+pub unsafe extern "C" fn racesim_run_skill_batch(
     data: *const GameData,
     race: *const RaceInput,
-    trials: *const SkillTrial,
-    count: usize,
+    batch: *const SkillBatch,
+    output: *mut SkillBatchOutput,
 ) -> i32 {
     guarded(1, || {
-        let (data, base) = unsafe { (&*data, &*race) };
-        for trial in unsafe { std::slice::from_raw_parts(trials, count) } {
-            watch_skills(data, base, trial)?;
+        let (data, base, batch, output) = unsafe { (&*data, &*race, &*batch, &mut *output) };
+        let skills = unsafe { std::slice::from_raw_parts(batch.skill_ids, batch.skill_count) };
+        let replaced = unsafe { std::slice::from_raw_parts(batch.replaced_skill_ids, batch.skill_count) };
+        let raw_lobbies = unsafe { std::slice::from_raw_parts(batch.lobbies, batch.lobby_count) };
+        let rules = unsafe { &*batch.score_rules };
+        let tallies = unsafe { std::slice::from_raw_parts_mut(output.tallies, batch.skill_count) };
+
+        let lobbies = prepare_lobbies(data, base, batch.runner, raw_lobbies, skills, replaced)?;
+
+        #[cfg(feature = "gpu")]
+        if gpu_trials::available(data) {
+            if let Some((b_score, b_wins, races_sim)) =
+                gpu_trials::run_skill_batch(data, &lobbies, skills, replaced, rules, tallies)
+            {
+                output.baseline_score = b_score;
+                output.baseline_wins = b_wins;
+                output.races_simulated = races_sim;
+                return Ok(0);
+            }
         }
+
+        let (b_score, b_wins, races_sim) = run_skill_batch_cpu(data, base, batch.runner, &lobbies, skills, replaced, rules, tallies)?;
+        output.baseline_score = b_score;
+        output.baseline_wins = b_wins;
+        output.races_simulated = races_sim;
         Ok(0)
     })
 }
 
-/// The races of one trial that watch its skills, on the CPU.
-fn watch_skills(data: &GameData, base: &RaceInput, trial: &SkillTrial) -> Result<(), String> {
-    {
-        let rules = unsafe { &*trial.score_rules };
-        let (skill_count, variation_count) = (trial.skill_count, trial.variation_count);
-        let skills = unsafe { std::slice::from_raw_parts(trial.skill_ids, skill_count) };
-        let replaced = unsafe { std::slice::from_raw_parts(trial.replaced_skill_ids, skill_count) };
-        let variations = unsafe { std::slice::from_raw_parts(trial.variations, variation_count) };
-        let baselines = unsafe { std::slice::from_raw_parts_mut(trial.baselines, variation_count) };
-        let activations = unsafe { std::slice::from_raw_parts_mut(trial.activations, skill_count * variation_count) };
-        // A trial without skills has no activation rows and still has baselines
-        let rows = activations.chunks_mut(skill_count.max(1)).chain(std::iter::repeat_with(|| &mut [][..]));
-        let races: Vec<_> = variations.iter().map(|variation| varied_race(base, trial, variation)).collect();
-        for_each_on_threads(
-            races.into_iter().zip(baselines).zip(rows),
-            || (),
-            |_, (((mut input, gate), baseline), row)| {
-                let horse = &mut input.horses[gate];
-                horse.skills.extend(skills.iter().map(|&skill_id| SkillInput { skill_id, level: 1 }));
-                horse.muted_skills = skills.to_vec();
-                horse.observed_skills = skills.to_vec();
-                // SAFETY: The race ends with this closure, and the row and the baseline hold nothing of it.
+/// Builds each lobby's base `RaceInput`, course facts, and the exact subset of candidate skills that can activate on
+/// that specific lobby (filtering out fixed mismatches like wrong season, weather, ground, track, or gate).
+fn prepare_lobbies(
+    data: &GameData,
+    base: &RaceInput,
+    runner: usize,
+    raw_lobbies: &[SkillLobby],
+    skills: &[i32],
+    replaced: &[i32],
+) -> Result<Vec<PreparedLobby>, String> {
+    let mut prepared: Vec<Option<PreparedLobby>> = (0..raw_lobbies.len()).map(|_| None).collect();
+    let slots: Vec<(usize, RaceInput, usize, Vec<i32>)> = raw_lobbies
+        .iter()
+        .enumerate()
+        .map(|(idx, lobby)| {
+            let (input, gate) = varied_lobby(base, runner, lobby);
+            let seeds = if lobby.seed_count == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(lobby.seeds, lobby.seed_count) }.to_vec()
+            };
+            (idx, input, gate, seeds)
+        })
+        .collect();
+    let results = Mutex::new(Vec::with_capacity(slots.len()));
+    for_each_on_threads(
+        slots.into_iter(),
+        || (),
+        |_, (idx, input, gate, seeds)| {
+            let (distance, border_time, active_skills) = {
+                // SAFETY: `unused_race` ends with this block; only primitive values and an outside-allocated Vec leave.
                 let _scope = unsafe { arena::open_scope() };
-                let (race, positioning_score) = simulate_to_finish(&input, data, gate, rules);
-                row.fill(0);
-                for span in race.recorder.skill_spans.iter().filter(|span| span.horse == gate) {
-                    if let Ok(k) = skills.binary_search(&span.skill_id) {
-                        row[k] |= FIRED_SKILL;
+                let mut unused_race = race::init(&input, data);
+                let distance = unused_race.info.race_course_set.distance;
+                let border_time = unused_race.info.border_time_scaled;
+                let mut active = arena::outside(|| Vec::with_capacity(skills.len()));
+                for k in 0..skills.len() {
+                    let can_new = !skill::never_activates(&mut unused_race, gate, skills[k]);
+                    let can_old = replaced[k] != 0 && !skill::never_activates(&mut unused_race, gate, replaced[k]);
+                    if can_new || can_old {
+                        arena::outside(|| active.push(k));
                     }
-                    for (flag, _) in row.iter_mut().zip(replaced).filter(|(_, tier)| **tier == span.skill_id) {
+                }
+                (distance, border_time, active)
+            };
+            results.lock().unwrap().push((idx, PreparedLobby { input, gate, distance, border_time, seeds, active_skills }));
+        },
+    )?;
+    for (idx, item) in results.into_inner().unwrap() {
+        prepared[idx] = Some(item);
+    }
+    Ok(prepared.into_iter().map(|o| o.unwrap()).collect())
+}
+
+/// CPU fallback for `racesim_run_skill_batch`: runs each lobby's seeds using a watching baseline race and
+/// `SharedRace` checkpoints, matching the GPU result bit for bit.
+#[allow(clippy::too_many_arguments)]
+fn run_skill_batch_cpu(
+    data: &GameData,
+    base: &RaceInput,
+    runner: usize,
+    lobbies: &[PreparedLobby],
+    skills: &[i32],
+    replaced: &[i32],
+    rules: &ScoreRules,
+    tallies: &mut [SkillTally],
+) -> Result<(i64, i64, u64), String> {
+    tallies.fill(SkillTally::default());
+    let mut baseline_score: i64 = 0;
+    let mut baseline_wins: i64 = 0;
+    let mut races_simulated: u64 = 0;
+    let can_share: Vec<bool> = skills
+        .iter()
+        .map(|&id| skill::stays_baseline_until_first_effect(data, base, runner, id))
+        .collect();
+
+    for lobby in lobbies {
+        let active = &lobby.active_skills;
+        let active_ids: Vec<i32> = active.iter().map(|&k| skills[k]).collect();
+        let active_replaced: Vec<i32> = active.iter().map(|&k| replaced[k]).collect();
+        let seed_count = lobby.seeds.len();
+        let active_count = active.len();
+
+        let mut baselines = vec![BaselineOutcome::default(); seed_count];
+        let mut activations = vec![0u8; active_count * seed_count];
+        let rows = activations.chunks_mut(active_count.max(1)).chain(std::iter::repeat_with(|| &mut [][..]));
+        for_each_on_threads(
+            lobby.seeds.iter().copied().zip(&mut baselines).zip(rows),
+            || lobby.input.clone(),
+            |input, ((seed, baseline), row)| {
+                input.random_seed = seed;
+                let horse = &mut input.horses[lobby.gate];
+                let base_skill_len = horse.skills.len();
+                horse.skills.extend(active_ids.iter().map(|&skill_id| SkillInput { skill_id, level: 1 }));
+                horse.muted_skills = active_ids.clone();
+                horse.observed_skills = active_ids.clone();
+                let _scope = unsafe { arena::open_scope() };
+                let (race, pos_score) = simulate_to_finish(input, data, lobby.gate, rules);
+                row.fill(0);
+                for span in race.recorder.skill_spans.iter().filter(|span| span.horse == lobby.gate) {
+                    if let Ok(a) = active_ids.binary_search(&span.skill_id) {
+                        row[a] |= FIRED_SKILL;
+                    }
+                    for (flag, _) in row.iter_mut().zip(&active_replaced).filter(|(_, tier)| **tier == span.skill_id) {
                         *flag |= FIRED_REPLACED_TIER;
                     }
                 }
                 *baseline = BaselineOutcome {
-                    score: positioning_score + race_score(&race, &input, gate, rules),
-                    finish_order: race.recorder.results[gate].finish_order,
+                    score: pos_score + race_score(&race, input, lobby.gate, rules),
+                    finish_order: race.recorder.results[lobby.gate].finish_order,
                 };
+                let horse = &mut input.horses[lobby.gate];
+                horse.skills.truncate(base_skill_len);
+                horse.muted_skills.clear();
+                horse.observed_skills.clear();
             },
         )?;
-        Ok(())
-    }
-}
+        for b in &baselines {
+            baseline_score += b.score as i64;
+            if b.finish_order == 0 {
+                baseline_wins += 1;
+            }
+        }
+        races_simulated += seed_count as u64;
+        if active_count == 0 {
+            continue;
+        }
 
-/// For each skill of the trial and each variation stored by `racesim_watch_skills` in which the skill or the tier that
-/// it replaces activated, simulates the race with that skill in effect and stores what it changed against the baseline.
-/// A race in which neither activated is the baseline race, so it is not repeated and stores no change. Each skill race
-/// continues from a stop of the race shared by the skills of its variation, where its skill allows that. The outcomes of
-/// skill `k` occupy the elements from `k * variation_count` in variation order. Leaves one processor thread free for
-/// the window. Returns 0 on success. One caller at a time may use the race. The data is read only.
-///
-/// # Safety
-/// `data` must come from `racesim_open` and `race` from `racesim_prepare_saved_race`. The arrays of `trial` must be
-/// readable for their counts and `score_rules` readable. `outcomes` must be writable for
-/// `skill_count * variation_count` elements.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn racesim_run_skill_trials(
-    data: *const GameData,
-    race: *const RaceInput,
-    trials: *const SkillTrial,
-    count: usize,
-    outcomes: *const *mut SkillOutcome,
-) -> i32 {
-    guarded(1, || {
-        let (data, base) = unsafe { (&*data, &*race) };
-        let trials: Vec<&SkillTrial> = unsafe { std::slice::from_raw_parts(trials, count) }.iter().collect();
-        let mut outputs: Vec<&mut [SkillOutcome]> = unsafe { std::slice::from_raw_parts(outcomes, count) }
+        // Build per-seed race inputs and shared stops for active skills that activated.
+        let seed_inputs: Vec<RaceInput> = lobby
+            .seeds
             .iter()
-            .zip(&trials)
-            .map(|(&at, trial)| unsafe { std::slice::from_raw_parts_mut(at, trial.skill_count * trial.variation_count) })
+            .map(|&seed| {
+                let mut input = lobby.input.clone();
+                input.random_seed = seed;
+                input
+            })
             .collect();
-        #[cfg(feature = "gpu")]
-        if gpu_trials::available(data) && gpu_trials::run_skill_trials(data, base, &trials, &mut outputs) {
-            return Ok(0);
-        }
-        for (trial, output) in trials.into_iter().zip(outputs) {
-            run_skill_trial(data, base, trial, output)?;
-        }
-        Ok(0)
-    })
-}
-
-/// The skill races of one trial, on the CPU.
-fn run_skill_trial(data: &GameData, base: &RaceInput, trial: &SkillTrial, outcomes: &mut [SkillOutcome]) -> Result<(), String> {
-    {
-        let rules = unsafe { &*trial.score_rules };
-        let (skill_count, variation_count) = (trial.skill_count, trial.variation_count);
-        let skills = unsafe { std::slice::from_raw_parts(trial.skill_ids, skill_count) };
-        let replaced = unsafe { std::slice::from_raw_parts(trial.replaced_skill_ids, skill_count) };
-        let variations = unsafe { std::slice::from_raw_parts(trial.variations, variation_count) };
-        let baselines = unsafe { std::slice::from_raw_parts(trial.baselines, variation_count) };
-        let activations = unsafe { std::slice::from_raw_parts(trial.activations, skill_count * variation_count) };
-        let races: Vec<_> = variations.iter().map(|variation| varied_race(base, trial, variation)).collect();
-        let can_share: Vec<_> = skills.iter().map(|&id| skill::stays_baseline_until_first_effect(data, base, trial.runner, id)).collect();
-        let mut shared_races: Vec<_> = races.iter().map(|_| None).collect();
+        let mut shared_races: Vec<Option<SharedRace<'_>>> = (0..seed_count).map(|_| None).collect();
         for_each_on_threads(
             shared_races.iter_mut().enumerate(),
             || (),
-            |_, (variation, shared)| {
-                let row = &activations[variation * skill_count..][..skill_count];
-                let (kept, tiers): (Vec<_>, Vec<_>) =
-                    (0..skill_count).filter(|&k| row[k] != 0 && can_share[k]).map(|k| (skills[k], replaced[k])).unzip();
+            |_, (s, shared)| {
+                let row = &activations[s * active_count..][..active_count];
+                let (kept, tiers): (Vec<_>, Vec<_>) = (0..active_count)
+                    .filter(|&a| row[a] != 0 && can_share[active[a]])
+                    .map(|a| (active_ids[a], active_replaced[a]))
+                    .unzip();
                 if !kept.is_empty() {
-                    let (input, gate) = &races[variation];
-                    *shared = Some(SharedRace::new(input, *gate, data, [&kept, &tiers], rules));
+                    *shared = Some(SharedRace::new(&seed_inputs[s], lobby.gate, data, [&kept, &tiers], rules));
                 }
             },
         )?;
+
+        let mut results = vec![(SkillOutcome::default(), false); active_count * seed_count];
+        let mut ran_count = std::sync::atomic::AtomicU64::new(0);
         for_each_on_threads(
-            outcomes.iter_mut().enumerate(),
-            || races.clone(),
-            |races, (position, outcome)| {
-                let (skill, variation) = (position / variation_count, position % variation_count);
-                *outcome = SkillOutcome::default();
-                if activations[variation * skill_count + skill] != 0 {
-                    let (input, gate) = &mut races[variation];
-                    let stop = shared_races[variation].as_ref().and_then(|shared: &SharedRace| shared.stop_before(skills[skill]));
-                    *outcome = run_skill_race(input, *gate, data, [skills[skill], replaced[skill]], stop, &baselines[variation], rules);
+            results.iter_mut().enumerate(),
+            || seed_inputs.clone(),
+            |inputs, (pos, out)| {
+                let (a, s) = (pos / seed_count, pos % seed_count);
+                let flag = activations[s * active_count + a];
+                let k = active[a];
+                if flag != 0 || !can_share[k] {
+                    let stop = if can_share[k] {
+                        shared_races[s].as_ref().and_then(|shared| shared.stop_before(active_ids[a]))
+                    } else {
+                        None
+                    };
+                    *out = run_skill_race(
+                        &mut inputs[s],
+                        lobby.gate,
+                        data,
+                        [active_ids[a], active_replaced[a]],
+                        stop,
+                        &baselines[s],
+                        rules,
+                    );
+                    ran_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    *out = (SkillOutcome::default(), false);
                 }
             },
         )?;
-        Ok(())
-    }
-}
-
-/// The arrays of a trial, which the application holds.
-struct TrialParts<'t> {
-    skills: &'t [i32],
-    replaced: &'t [i32],
-    variations: &'t [RaceVariation],
-    baselines: &'t [BaselineOutcome],
-    activations: &'t [u8],
-}
-
-/// Returns the arrays of a trial.
-///
-/// # Safety
-/// The arrays of `trial` must be readable for their counts.
-unsafe fn trial_parts(trial: &SkillTrial) -> TrialParts<'_> {
-    let (skill_count, variation_count) = (trial.skill_count, trial.variation_count);
-    unsafe {
-        TrialParts {
-            skills: std::slice::from_raw_parts(trial.skill_ids, skill_count),
-            replaced: std::slice::from_raw_parts(trial.replaced_skill_ids, skill_count),
-            variations: std::slice::from_raw_parts(trial.variations, variation_count),
-            baselines: std::slice::from_raw_parts(trial.baselines, variation_count),
-            activations: std::slice::from_raw_parts(trial.activations, skill_count * variation_count),
+        races_simulated += *ran_count.get_mut();
+        for a in 0..active_count {
+            let tally = &mut tallies[active[a]];
+            for &(outcome, activated) in &results[a * seed_count..(a + 1) * seed_count] {
+                if activated {
+                    tally.activations += 1;
+                }
+                tally.win_delta += outcome.win_delta as i64;
+                tally.score_delta += outcome.score_delta as i64;
+            }
         }
     }
+
+    Ok((baseline_score, baseline_wins, races_simulated))
 }
 
-/// Returns the race of a variation on the trial's course and the gate of the runner under test.
-fn varied_race(base: &RaceInput, trial: &SkillTrial, variation: &RaceVariation) -> (RaceInput, usize) {
-    let order = &variation.gate_order[..base.horses.len()];
+/// Returns the base race of a lobby and the gate of the runner under test, with positioning tracking enabled.
+fn varied_lobby(base: &RaceInput, runner: usize, lobby: &SkillLobby) -> (RaceInput, usize) {
+    let order = &lobby.gate_order[..base.horses.len()];
     let mut horses: Vec<_> = order.iter().map(|&index| base.horses[index as usize].clone()).collect();
     for (gate, horse) in horses.iter_mut().enumerate() {
         horse.frame_order = gate as i32 + 1;
     }
-    let gate = order.iter().position(|&index| index as usize == trial.runner);
+    let gate = order
+        .iter()
+        .position(|&index| index as usize == runner)
+        .expect("every lobby holds the runner under test at a gate");
+    horses[gate].track_positioning = true;
     let input = RaceInput {
-        random_seed: variation.seed,
-        course_set_id: trial.course_set_id,
-        ground_condition: variation.ground_condition,
-        weather: variation.weather,
-        season: variation.season,
+        random_seed: 0,
+        course_set_id: lobby.course_set_id,
+        ground_condition: lobby.ground_condition,
+        weather: lobby.weather,
+        season: lobby.season,
         time: base.time,
         race_type: base.race_type,
         horses,
-        race_instance_id: trial.race_instance_id,
+        race_instance_id: lobby.race_instance_id,
     };
-    (input, gate.expect("every variation holds the runner under test at a gate"))
+    (input, gate)
 }
 
 /// A variation of a trial up to the first effects of its skills, from which each skill race continues.
@@ -702,12 +824,14 @@ fn run_skill_race(
     stop: Option<&RaceStop>,
     baseline: &BaselineOutcome,
     rules: &ScoreRules,
-) -> SkillOutcome {
+) -> (SkillOutcome, bool) {
     let horse = &mut input.horses[gate];
     horse.skills.push(SkillInput { skill_id, level: 1 });
     horse.observed_skills.push(skill_id);
-    horse.muted_skills.push(replaced_id);
-    let (score, finish_order) = {
+    if replaced_id != 0 {
+        horse.muted_skills.push(replaced_id);
+    }
+    let (score, finish_order, activated) = {
         // SAFETY: The race ends with this block, and the stop and the input are older than the scope.
         let _scope = unsafe { arena::open_scope() };
         let (race, positioning_score) = match stop {
@@ -720,16 +844,20 @@ fn run_skill_race(
             }
             None => finish_race(started_race(input, data), input, gate, rules, PositioningProgress::default()),
         };
-        (positioning_score + race_score(&race, input, gate, rules), race.recorder.results[gate].finish_order)
+        let activated = race.recorder.skill_spans.iter().any(|span| span.horse == gate && span.skill_id == skill_id);
+        (positioning_score + race_score(&race, input, gate, rules), race.recorder.results[gate].finish_order, activated)
     };
     let horse = &mut input.horses[gate];
     horse.skills.pop();
     horse.observed_skills.clear();
     horse.muted_skills.clear();
-    SkillOutcome {
-        win_delta: (finish_order == 0) as i32 - (baseline.finish_order == 0) as i32,
-        score_delta: score - baseline.score,
-    }
+    (
+        SkillOutcome {
+            win_delta: (finish_order == 0) as i32 - (baseline.finish_order == 0) as i32,
+            score_delta: score - baseline.score,
+        },
+        activated,
+    )
 }
 
 /// What the score of the runner under test has gathered so far for being ahead going into each phase.
@@ -776,7 +904,7 @@ fn finish_race<'a>(
 
 /// Simulates one race and returns the finished race with the score of the runner at `gate` for being ahead going into
 /// each phase.
-fn simulate_to_finish<'a>(input: &'a RaceInput, data: &'a GameData, gate: usize, rules: &ScoreRules) -> (Race<'a>, i32) {
+pub(crate) fn simulate_to_finish<'a>(input: &'a RaceInput, data: &'a GameData, gate: usize, rules: &ScoreRules) -> (Race<'a>, i32) {
     finish_race(started_race(input, data), input, gate, rules, PositioningProgress::default())
 }
 
@@ -789,7 +917,7 @@ fn is_ahead_of_same_style(race: &Race, input: &RaceInput, gate: usize) -> bool {
 
 /// Returns the team trial score before bonuses of the runner at `gate` in a finished race, without the score for being
 /// ahead going into each phase. The activations of a muted skill do not score.
-fn race_score(race: &Race, input: &RaceInput, gate: usize, rules: &ScoreRules) -> i32 {
+pub(crate) fn race_score(race: &Race, input: &RaceInput, gate: usize, rules: &ScoreRules) -> i32 {
     let spans = race.recorder.spans.iter().filter(|span| span.horse == gate && span.kind == span_kind::RUSHED);
     let record = RunnerRecord {
         results: &race.recorder.results,
@@ -799,6 +927,21 @@ fn race_score(race: &Race, input: &RaceInput, gate: usize, rules: &ScoreRules) -
     };
     let events = race.recorder.events.iter().filter(|event| event.kind == event_kind::SKILL && event.params[0] == gate as i32);
     team_trial_score(&record, &input.horses[gate], rules, race.data, events.map(|event| (event.params[1], 1)))
+}
+
+/// Returns the raw team trial score earned by a single skill event of `skill_id` at `level`.
+pub(crate) fn skill_event_value(skill_id: i32, level: i32, rules: &ScoreRules, data: &GameData) -> i32 {
+    match data.skills.get(&skill_id).map_or(0, |skill| skill.rarity) {
+        RARITY_NORMAL => rules.normal_skill,
+        RARITY_RARE => rules.rare_skill,
+        RARITY_EVOLVED => rules.evolved_skill,
+        rarity @ RARITY_FIRST_UNIQUE..=RARITY_LAST_UNIQUE => {
+            let idx = (rarity - RARITY_FIRST_UNIQUE) as usize;
+            let lv = (level - 1).clamp(0, 9) as usize;
+            rules.unique_skill[idx][lv]
+        }
+        _ => 0,
+    }
 }
 
 /// What a finished race recorded of the runner at `gate` that its team trial score reads.
@@ -848,16 +991,8 @@ fn team_trial_score(
         if entry.muted_skills.contains(&skill_id) {
             return 0;
         }
-        let each = match data.skills.get(&skill_id).map_or(0, |skill| skill.rarity) {
-            RARITY_NORMAL => rules.normal_skill,
-            RARITY_RARE => rules.rare_skill,
-            rarity if rarity >= RARITY_FIRST_UNIQUE => {
-                let level = entry.skills.iter().find(|skill| skill.skill_id == skill_id).map_or(1, |skill| skill.level);
-                rules.unique_skill[(rarity - RARITY_FIRST_UNIQUE) as usize][(level - 1) as usize]
-            }
-            _ => 0,
-        };
-        each * events as i32
+        let level = entry.skills.iter().find(|skill| skill.skill_id == skill_id).map_or(1, |skill| skill.level);
+        skill_event_value(skill_id, level, rules, data) * events as i32
     };
     score + skill_events.map(skill_score).sum::<i32>()
 }
