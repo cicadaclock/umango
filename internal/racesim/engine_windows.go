@@ -13,7 +13,7 @@ import (
 
 const (
 	// Interface version of the engine library that this package calls
-	interfaceVersion = 9
+	interfaceVersion = 10
 	// Longest failure text that this package reads from the library
 	errorTextCapacity = 1024
 )
@@ -44,6 +44,7 @@ type skillBatchRequest struct {
 	lobbies                    *skillLobbyRequest
 	lobbyCount                 uintptr
 	scoreRules                 *ScoreRules
+	stop                       *uint32
 }
 
 // skillBatchOutput is what the library stores for one skill batch, in the layout of its SkillBatchOutput
@@ -78,6 +79,7 @@ func (b *SkillBatch) request() (skillBatchRequest, []skillLobbyRequest) {
 		lobbies:          unsafe.SliceData(lobbies),
 		lobbyCount:       uintptr(len(lobbies)),
 		scoreRules:       b.Rules,
+		stop:             b.Stop,
 	}
 	return req, lobbies
 }

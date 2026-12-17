@@ -24,7 +24,7 @@ use uma_race_sim::sim::tick;
 static ALLOCATOR: ArenaAllocator = ArenaAllocator;
 
 /// Version of this interface, checked by the application when it loads the library.
-const INTERFACE_VERSION: u32 = 9;
+const INTERFACE_VERSION: u32 = 10;
 
 /// HP that runs out within this many meters of the goal does not count as running out short of the goal.
 const HP_OUT_GOAL_MARGIN: f32 = 0.1;
@@ -189,6 +189,8 @@ pub struct SkillBatch {
     lobbies: *const SkillLobby,
     lobby_count: usize,
     score_rules: *const ScoreRules,
+    /// Optional non-zero cancellation flag checked between chunks/steps and CPU lobbies.
+    stop: *const std::sync::atomic::AtomicU32,
 }
 
 /// Accumulated results of one candidate skill across a batch of lobbies. The application holds the same layout.
@@ -485,6 +487,7 @@ pub unsafe extern "C" fn racesim_run_skill_batch(
         let replaced = unsafe { std::slice::from_raw_parts(batch.replaced_skill_ids, batch.skill_count) };
         let raw_lobbies = unsafe { std::slice::from_raw_parts(batch.lobbies, batch.lobby_count) };
         let rules = unsafe { &*batch.score_rules };
+        let stop = unsafe { batch.stop.as_ref() };
         let tallies = unsafe { std::slice::from_raw_parts_mut(output.tallies, batch.skill_count) };
 
         let lobbies = prepare_lobbies(data, base, batch.runner, raw_lobbies, skills, replaced)?;
@@ -492,7 +495,7 @@ pub unsafe extern "C" fn racesim_run_skill_batch(
         #[cfg(feature = "gpu")]
         if gpu_trials::available(data) {
             if let Some((b_score, b_wins, races_sim)) =
-                gpu_trials::run_skill_batch(data, &lobbies, skills, replaced, rules, tallies)
+                gpu_trials::run_skill_batch(data, &lobbies, skills, replaced, rules, stop, tallies)
             {
                 output.baseline_score = b_score;
                 output.baseline_wins = b_wins;
@@ -501,7 +504,8 @@ pub unsafe extern "C" fn racesim_run_skill_batch(
             }
         }
 
-        let (b_score, b_wins, races_sim) = run_skill_batch_cpu(data, base, batch.runner, &lobbies, skills, replaced, rules, tallies)?;
+        let (b_score, b_wins, races_sim) =
+            run_skill_batch_cpu(data, base, batch.runner, &lobbies, skills, replaced, rules, stop, tallies)?;
         output.baseline_score = b_score;
         output.baseline_wins = b_wins;
         output.races_simulated = races_sim;
@@ -574,6 +578,7 @@ fn run_skill_batch_cpu(
     skills: &[i32],
     replaced: &[i32],
     rules: &ScoreRules,
+    stop: Option<&std::sync::atomic::AtomicU32>,
     tallies: &mut [SkillTally],
 ) -> Result<(i64, i64, u64), String> {
     tallies.fill(SkillTally::default());
@@ -586,6 +591,9 @@ fn run_skill_batch_cpu(
         .collect();
 
     for lobby in lobbies {
+        if stop.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed) != 0) {
+            break;
+        }
         let active = &lobby.active_skills;
         let active_ids: Vec<i32> = active.iter().map(|&k| skills[k]).collect();
         let active_replaced: Vec<i32> = active.iter().map(|&k| replaced[k]).collect();

@@ -7,7 +7,7 @@
 //! directly from the minimal readback planes with zero per-race allocations.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -141,6 +141,12 @@ struct TemplateScoring {
     added_skill_pos: Option<usize>,
 }
 
+/// Returns true when the caller requested cancellation.
+#[inline]
+fn is_stopped(stop: Option<&AtomicU32>) -> bool {
+    stop.is_some_and(|flag| flag.load(Ordering::Relaxed) != 0)
+}
+
 /// Runs a batch of lobbies and all their active candidate skills on the GPU V2 backend.
 /// Returns `Some((baseline_score, baseline_wins, races_simulated))` on success, or `None` on failure
 /// (in which case the caller falls back to CPU).
@@ -150,12 +156,13 @@ pub fn run_skill_batch(
     skills: &[i32],
     replaced: &[i32],
     rules: &ScoreRules,
+    stop: Option<&AtomicU32>,
     tallies: &mut [SkillTally],
 ) -> Option<(i64, i64, u64)> {
     if lobbies.iter().any(|l| needs_cpu(data, &l.input)) {
         return None;
     }
-    let result = attempt(|| run_on_gpu(data, lobbies, skills, replaced, rules, tallies));
+    let result = attempt(|| run_on_gpu(data, lobbies, skills, replaced, rules, stop, tallies));
     if result.is_none() {
         GPU_FAILED.store(true, Ordering::Relaxed);
     }
@@ -169,6 +176,7 @@ fn run_on_gpu(
     skills: &[i32],
     replaced: &[i32],
     rules: &ScoreRules,
+    stop: Option<&AtomicU32>,
     tallies: &mut [SkillTally],
 ) -> Result<(i64, i64, u64), String> {
     let sim = simulator(data).ok_or("no GPU")?.lock().map_err(|_| "the GPU simulator failed earlier")?;
@@ -220,6 +228,9 @@ fn run_on_gpu(
     // Run baseline jobs first so every lobby's baselines are available for all skill batches.
     let base_chunks = chunk_jobs(&baseline_jobs, lobbies, max_batch_lanes);
     for chunk in &base_chunks {
+        if is_stopped(stop) {
+            return Ok((baseline_score, baseline_wins, races_simulated));
+        }
         let t0 = Instant::now();
         let templates = build_templates(data, lobbies, chunk, skills, replaced, &shared, sim.threads);
         total_tpl += t0.elapsed();
@@ -234,6 +245,7 @@ fn run_on_gpu(
             max_skill_bytes,
             rules,
             data,
+            stop,
             &mut prev,
             &mut baselines,
             &mut baseline_score,
@@ -243,6 +255,9 @@ fn run_on_gpu(
         total_init += sub_init;
         total_steps += sub_steps;
         total_read += sub_read;
+        if is_stopped(stop) {
+            return Ok((baseline_score, baseline_wins, races_simulated));
+        }
         total_flagged += flagged.len();
         finish_flagged_on_cpu(
             data,
@@ -264,13 +279,16 @@ fn run_on_gpu(
 
     // Phase 2: All active skill jobs, pipelining CPU template building of chunk b + 1 with GPU execution of chunk b.
     let skill_chunks = chunk_jobs(&skill_jobs, lobbies, max_batch_lanes);
-    if !skill_chunks.is_empty() {
+    if !skill_chunks.is_empty() && !is_stopped(stop) {
         let build_threads = sim.threads.saturating_sub(1).max(1);
         let t0 = Instant::now();
         let mut current_templates = build_templates(data, lobbies, &skill_chunks[0], skills, replaced, &shared, sim.threads);
         total_tpl += t0.elapsed();
 
         for b in 0..skill_chunks.len() {
+            if is_stopped(stop) {
+                return Ok((baseline_score, baseline_wins, races_simulated));
+            }
             let chunk = &skill_chunks[b];
             let templates = std::mem::take(&mut current_templates);
             let next_chunk = skill_chunks.get(b + 1);
@@ -295,6 +313,7 @@ fn run_on_gpu(
                     max_skill_bytes,
                     rules,
                     data,
+                    stop,
                     &mut prev,
                     &mut baselines,
                     &mut baseline_score,
@@ -309,6 +328,9 @@ fn run_on_gpu(
             total_init += sub_init;
             total_steps += sub_steps;
             total_read += sub_read;
+            if is_stopped(stop) {
+                return Ok((baseline_score, baseline_wins, races_simulated));
+            }
             total_flagged += flagged.len();
             if !flagged.is_empty() {
                 finish_flagged_on_cpu(
@@ -472,13 +494,14 @@ fn execute_chunk(
     max_skill_bytes: u64,
     rules: &ScoreRules,
     data: &GameData,
+    stop: Option<&AtomicU32>,
     prev: &mut Option<Lanes<'static>>,
     baselines: &mut [Vec<BaselineOutcome>],
     baseline_score: &mut i64,
     baseline_wins: &mut i64,
     tallies: &mut [SkillTally],
 ) -> Result<(Duration, Duration, Duration, Vec<(Job, usize)>), String> {
-    if jobs.is_empty() {
+    if jobs.is_empty() || is_stopped(stop) {
         return Ok((Duration::ZERO, Duration::ZERO, Duration::ZERO, Vec::new()));
     }
     // Check whether the whole chunk fits `max_skill_bytes`; if not, split in half recursively.
@@ -489,11 +512,14 @@ fn execute_chunk(
         let mid = jobs.len() / 2;
         let (i1, s1, r1, mut f1) = execute_chunk(
             sim, &jobs[..mid], &templates[..mid], lobbies, skills, replaced, runner_count, max_skill_bytes, rules, data,
-            prev, baselines, baseline_score, baseline_wins, tallies,
+            stop, prev, baselines, baseline_score, baseline_wins, tallies,
         )?;
+        if is_stopped(stop) {
+            return Ok((i1, s1, r1, f1));
+        }
         let (i2, s2, r2, f2) = execute_chunk(
             sim, &jobs[mid..], &templates[mid..], lobbies, skills, replaced, runner_count, max_skill_bytes, rules, data,
-            prev, baselines, baseline_score, baseline_wins, tallies,
+            stop, prev, baselines, baseline_score, baseline_wins, tallies,
         )?;
         f1.extend(f2);
         return Ok((i1 + i2, s1 + s2, r1 + r2, f1));
@@ -537,11 +563,14 @@ fn execute_chunk(
             let mid = jobs.len() / 2;
             let (i1, s1, r1, mut f1) = execute_chunk(
                 sim, &jobs[..mid], &templates[..mid], lobbies, skills, replaced, runner_count, max_skill_bytes, rules, data,
-                prev, baselines, baseline_score, baseline_wins, tallies,
+                stop, prev, baselines, baseline_score, baseline_wins, tallies,
             )?;
+            if is_stopped(stop) {
+                return Ok((i1, s1, r1, f1));
+            }
             let (i2, s2, r2, f2) = execute_chunk(
                 sim, &jobs[mid..], &templates[mid..], lobbies, skills, replaced, runner_count, max_skill_bytes, rules, data,
-                prev, baselines, baseline_score, baseline_wins, tallies,
+                stop, prev, baselines, baseline_score, baseline_wins, tallies,
             )?;
             f1.extend(f2);
             return Ok((i1 + i2, s1 + s2, r1 + r2, f1));
@@ -555,6 +584,10 @@ fn execute_chunk(
     let mut steps = 0u32;
     let (mut done_cnt, mut lane_offset, mut groups) = dev.active_range(sim.gpu)?;
     while steps < MAX_STEPS && done_cnt < dev.lanes {
+        if is_stopped(stop) {
+            *prev = Some(dev);
+            return Ok((init_dt, t_steps.elapsed(), Duration::ZERO, Vec::new()));
+        }
         let chunk_steps = if done_cnt > 0 { 100 } else { 200 };
         sim.runner.steps_paced_range(&dev, &sim.params, chunk_steps, SUBMIT_BUDGET, &mut pace, lane_offset, groups)?;
         steps += chunk_steps;

@@ -131,6 +131,8 @@ type SkillBatch struct {
 	ReplacedSkillIds []int32
 	Lobbies          []SkillLobby
 	Rules            *ScoreRules
+	// Optional non-zero cancellation flag checked by the engine during long batches
+	Stop *uint32
 }
 
 // SkillTally holds accumulated counts for one candidate skill across a batch. The engine library
@@ -197,25 +199,20 @@ type SkillSurveyBaseline struct {
 type SkillSurveyReport struct {
 	// Skills that a runner could learn and those that can activate on some course of the pool
 	CandidateSkills, PossibleSkills int
-	// Rounds finished and in the complete survey
-	RoundsDone, TotalRounds int
-	// Estimated seconds until the survey completes, 0 before the first round finishes
-	SecondsLeft float64
 	// Races simulated so far, baseline and skill races included
 	RacesSimulated int
-	// Races per course behind the current summaries
+	// Races per course behind the current summaries (0 before the batch finishes)
 	RacesPerCourse int
-	// The result so far, present on every report once the first round finishes
+	// The complete result, present on the final report
 	Summaries []SkillSummary
 	Baseline  SkillSurveyBaseline
 }
 
 // RunSkillSurvey tests every skill that the runner can learn and that can activate on any course
-// of the category's pool. Each course runs stratified (condition, gate order) lobbies of 32 seeds
-// each so every GPU V2 Wave32 runs one uniform lobby via GPU-side initialization with zero
-// cross-lobby divergence. Every possible skill runs every round (no proc-rate culling or contender
-// cutoff). Reports arrive once possible skills are known and after each round of 32 races per
-// course, and the survey returns cleanly between rounds when stop is set.
+// of the category's pool. All stratified (condition, gate order) lobbies of 32 seeds each are
+// submitted in one GPU V2 batch sorted by course distance so chunks stay full, CPU template
+// building pipelines behind GPU stepping, and shorter courses retire together. Reports once when
+// possible skills are found and once when the survey finishes; setting stop cancels promptly.
 func RunSkillSurvey(config *SkillSurveyConfig, stop *atomic.Bool, report func(SkillSurveyReport)) error {
 	race, err := config.Engine.Prepare(config.Round.SavedRace)
 	if err != nil {
@@ -262,70 +259,73 @@ func RunSkillSurvey(config *SkillSurveyConfig, stop *atomic.Bool, report func(Sk
 	state := SkillSurveyReport{
 		CandidateSkills: len(allSkillIds),
 		PossibleSkills:  len(skillIds),
-		TotalRounds:     SkillSurveyLobbiesPerCourse,
 	}
 	report(state)
 
 	rounds := buildSurveyRounds(courses, config, rand.New(rand.NewPCG(uint64(config.Round.Seed), 0)))
-	totals := make([]SkillTally, len(skillIds))
-	roundTallies := make([]SkillTally, len(skillIds))
-	var baselineScore, baselineWins int64
-	began := time.Now()
-
+	lobbies := make([]SkillLobby, 0, len(courses)*SkillSurveyLobbiesPerCourse)
 	for r := range rounds {
-		if stop.Load() {
-			return nil
-		}
-		batch := SkillBatch{
-			Runner:           config.Runner.Index,
-			SkillIds:         skillIds,
-			ReplacedSkillIds: replacedIds,
-			Lobbies:          rounds[r],
-			Rules:            &rules,
-		}
-		res, err := config.Engine.RunSkillBatch(race, &batch, roundTallies)
-		if err != nil {
-			return err
-		}
-		baselineScore += res.BaselineScore
-		baselineWins += res.BaselineWins
-		for k := range totals {
-			totals[k].Activations += roundTallies[k].Activations
-			totals[k].WinDelta += roundTallies[k].WinDelta
-			totals[k].ScoreDelta += roundTallies[k].ScoreDelta
-		}
+		lobbies = append(lobbies, rounds[r]...)
+	}
 
-		state.RoundsDone = r + 1
-		state.RacesPerCourse = state.RoundsDone * SkillSurveySeedsPerLobby
-		state.RacesSimulated += res.RacesSimulated
-		roundsLeft := state.TotalRounds - state.RoundsDone
-		if roundsLeft > 0 {
-			state.SecondsLeft = time.Since(began).Seconds() * float64(roundsLeft) / float64(state.RoundsDone)
-		} else {
-			state.SecondsLeft = 0
-		}
-
-		totalRaces := float64(state.RacesPerCourse * len(courses))
-		state.Baseline = SkillSurveyBaseline{
-			Score:   float64(baselineScore) / totalRaces,
-			WinRate: float64(baselineWins) / totalRaces,
-		}
-		summaries := make([]SkillSummary, len(skillIds))
-		for k := range skillIds {
-			summaries[k] = SkillSummary{
-				SkillId:         int(skillIds[k]),
-				ReplacedSkillId: int(replacedIds[k]),
-				SkillPoints:     skillPoints[k],
-				RacesPerCourse:  state.RacesPerCourse,
-				ProcRate:        float64(totals[k].Activations) / totalRaces,
-				WinDelta:        float64(totals[k].WinDelta) / totalRaces,
-				ScoreDelta:      float64(totals[k].ScoreDelta) / totalRaces,
+	// Mirror stop (*atomic.Bool) into a C-compatible uint32 flag so the engine cancels promptly.
+	var cancelFlag uint32
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if stop.Load() {
+				atomic.StoreUint32(&cancelFlag, 1)
+				return
+			}
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
 			}
 		}
-		state.Summaries = summaries
-		report(state)
-		state.Summaries = nil
+	}()
+	defer close(done)
+
+	tallies := make([]SkillTally, len(skillIds))
+	batch := SkillBatch{
+		Runner:           config.Runner.Index,
+		SkillIds:         skillIds,
+		ReplacedSkillIds: replacedIds,
+		Lobbies:          lobbies,
+		Rules:            &rules,
+		Stop:             &cancelFlag,
 	}
+	res, err := config.Engine.RunSkillBatch(race, &batch, tallies)
+	if err != nil {
+		return err
+	}
+	if stop.Load() {
+		return nil
+	}
+
+	totalRaces := float64(SkillSurveyRaces * len(courses))
+	state.RacesPerCourse = SkillSurveyRaces
+	state.RacesSimulated = res.RacesSimulated
+	state.Baseline = SkillSurveyBaseline{
+		Score:   float64(res.BaselineScore) / totalRaces,
+		WinRate: float64(res.BaselineWins) / totalRaces,
+	}
+	summaries := make([]SkillSummary, len(skillIds))
+	for k := range skillIds {
+		summaries[k] = SkillSummary{
+			SkillId:         int(skillIds[k]),
+			ReplacedSkillId: int(replacedIds[k]),
+			SkillPoints:     skillPoints[k],
+			RacesPerCourse:  SkillSurveyRaces,
+			ProcRate:        float64(tallies[k].Activations) / totalRaces,
+			WinDelta:        float64(tallies[k].WinDelta) / totalRaces,
+			ScoreDelta:      float64(tallies[k].ScoreDelta) / totalRaces,
+		}
+	}
+	state.Summaries = summaries
+	report(state)
 	return nil
 }
 

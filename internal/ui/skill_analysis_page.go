@@ -429,18 +429,10 @@ func (p *skillAnalysisPage) statusText() string {
 		}
 		return fmt.Sprintf(racesSimulatedText, groupedDigits(r.RacesSimulated), p.elapsed.Seconds())
 	}
-	if r.TotalRounds == 0 {
+	if r.CandidateSkills == 0 {
 		return findingSkillsText
 	}
-	status := fmt.Sprintf("%d of %d skills can activate", r.PossibleSkills, r.CandidateSkills)
-	if r.RoundsDone > 0 && r.SecondsLeft > 0 {
-		if r.SecondsLeft >= 60 {
-			status += fmt.Sprintf(", %.1f min left", r.SecondsLeft/60)
-		} else {
-			status += fmt.Sprintf(", %.0f s left", max(r.SecondsLeft, 1))
-		}
-	}
-	return status
+	return fmt.Sprintf("%d of %d skills can activate", r.PossibleSkills, r.CandidateSkills)
 }
 
 // layout draws the toolbar above the table, or an instruction
