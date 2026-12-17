@@ -33,13 +33,11 @@ const (
 	selectCategoryText      = "Select a category, then an uma on that team"
 	selectUmaText           = "Select an uma on the team"
 	readyToStartText        = "Start the analysis to simulate each skill on every course of the pool"
-	watchingRacesText       = "Watching %d races per course for skill activations…"
+	simulatingRacesText     = "Simulating all %d possible skills (%d races per course)…"
 	missingEngineText       = "The race engine files are missing, as the Simulator tab lists"
 	findingSkillsText       = "Finding skills that can activate…"
 	racesSimulatedText      = "%s races simulated in %.1f seconds"
-	// Marks a value of a skill that stopped before the contenders
-	skillAnalysisFewerRacesMark = "~"
-	skillAnalysisEmptyCell      = "-"
+	skillAnalysisEmptyCell  = "-"
 	skillAnalysisRowHeight      = unit.Dp(26)
 	// Space between the groups of controls in the toolbar
 	skillAnalysisGroupGap = unit.Dp(14)
@@ -68,8 +66,6 @@ type skillAnalysisRow struct {
 	summary       racesim.SkillSummary
 	// Whether the win and score changes hold races yet
 	measured bool
-	// Whether the skill stopped on fewer races than the contenders
-	fewerRaces bool
 }
 
 // measuredCell returns the text of a measured value, or the empty cell before any race
@@ -77,11 +73,7 @@ func (row *skillAnalysisRow) measuredCell(format string, value float64) string {
 	if !row.measured {
 		return skillAnalysisEmptyCell
 	}
-	text := fmt.Sprintf(format, value)
-	if row.fewerRaces {
-		return skillAnalysisFewerRacesMark + text
-	}
-	return text
+	return fmt.Sprintf(format, value)
 }
 
 // skillAnalysisColumns defines the skill analysis table. A column without a key sorts by skill name.
@@ -351,7 +343,6 @@ func (p *skillAnalysisPage) newRows(summaries []racesim.SkillSummary, racesPerCo
 			scorePerPoint: summary.ScoreDelta / float64(summary.SkillPoints),
 			summary:       *summary,
 			measured:      racesPerCourse > 0,
-			fewerRaces:    summary.RacesPerCourse < racesPerCourse,
 		}
 	}
 	return rows
@@ -438,12 +429,16 @@ func (p *skillAnalysisPage) statusText() string {
 		}
 		return fmt.Sprintf(racesSimulatedText, groupedDigits(r.RacesSimulated), p.elapsed.Seconds())
 	}
-	if r.TotalCourseRuns == 0 {
+	if r.TotalRounds == 0 {
 		return findingSkillsText
 	}
 	status := fmt.Sprintf("%d of %d skills can activate", r.PossibleSkills, r.CandidateSkills)
-	if r.CourseRuns > 0 {
-		status += fmt.Sprintf(", %.0f min left", max(r.SecondsLeft/60, 1))
+	if r.RoundsDone > 0 && r.SecondsLeft > 0 {
+		if r.SecondsLeft >= 60 {
+			status += fmt.Sprintf(", %.1f min left", r.SecondsLeft/60)
+		} else {
+			status += fmt.Sprintf(", %.0f s left", max(r.SecondsLeft, 1))
+		}
 	}
 	return status
 }
@@ -470,7 +465,10 @@ func (p *skillAnalysisPage) layout(gtx layout.Context, theme *material.Theme, in
 func (p *skillAnalysisPage) instruction() string {
 	switch {
 	case p.running:
-		return fmt.Sprintf(watchingRacesText, racesim.SkillSurveyRaces)
+		if p.report.PossibleSkills > 0 {
+			return fmt.Sprintf(simulatingRacesText, p.report.PossibleSkills, racesim.SkillSurveyRaces)
+		}
+		return findingSkillsText
 	case p.round == nil:
 		return selectCategoryText
 	case p.selectedRunner < 0:
