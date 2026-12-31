@@ -4,6 +4,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -11,6 +12,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 
 	"github.com/cicadaclock/umango/internal/data"
@@ -31,6 +33,7 @@ var categoryOrder = []races.DistanceType{
 
 func main() {
 	presetName := flag.String("preset", "balanced", "optimizer preset: quick, balanced, thorough")
+	stratFilter := flag.String("strategies", "mckp,memetic,surrogate,beam", "comma-separated strategies: mckp,memetic,surrogate,beam")
 	verifyTrials := flag.Int("verify", 512, "verification races inside each strategy")
 	heldOutTrials := flag.Int("heldout", 1024, "disjoint held-out test races per finalist")
 	poolSize := flag.Int("pool", 32, "target hinted skill pool size per career instance")
@@ -79,11 +82,26 @@ func main() {
 		log.Fatalf("read TT rounds: %v", err)
 	}
 
-	strategies := []racesim.OptimizerStrategy{
-		racesim.StrategyMCKPLS{},
-		racesim.StrategyMemeticCEM{},
-		racesim.StrategySurrogateBO{},
-		racesim.StrategyBeam{},
+	allStrategies := map[string]racesim.OptimizerStrategy{
+		"mckp":      racesim.StrategyMCKPLS{},
+		"memetic":   racesim.StrategyMemeticCEM{},
+		"surrogate": racesim.StrategySurrogateBO{},
+		"beam":      racesim.StrategyBeam{},
+	}
+	var strategies []racesim.OptimizerStrategy
+	for _, token := range strings.Split(*stratFilter, ",") {
+		key := strings.TrimSpace(strings.ToLower(token))
+		if key == "" {
+			continue
+		}
+		strat, ok := allStrategies[key]
+		if !ok {
+			log.Fatalf("unknown strategy %q", token)
+		}
+		strategies = append(strategies, strat)
+	}
+	if len(strategies) == 0 {
+		log.Fatalf("no strategies selected")
 	}
 
 	fmt.Printf("=== Umango Skill Optimizer GPU Benchmark ===\n")
@@ -290,6 +308,25 @@ func pickReplacedFromRound(round racesim.TeamRound, ds *data.DataStore) racesim.
 		return racesim.Contestant{}
 	}
 	runner := round.Team[0]
+	var saved struct {
+		Runners []struct {
+			Entry json.RawMessage `json:"responseHorseData"`
+		} `json:"raceHorse"`
+	}
+	if err := json.Unmarshal(round.SavedRace, &saved); err == nil && runner.Index < len(saved.Runners) {
+		var horse races.RaceHorseData
+		if err := json.Unmarshal(saved.Runners[runner.Index].Entry, &horse); err == nil && horse.CardId != 0 {
+			name := ds.CharaName(horse.CharaId)
+			if name == "" {
+				name = ds.CharaName(ds.CardChara(horse.CardId))
+			}
+			c := racesim.ContestantFromRaceHorse(horse, name)
+			if c.CharaId == 0 {
+				c.CharaId = ds.CardChara(horse.CardId)
+			}
+			return c
+		}
+	}
 	skills := make([]veteran.Skill, len(runner.SkillIds))
 	for i, id := range runner.SkillIds {
 		skills[i] = veteran.Skill{SkillId: id, Level: 1}
