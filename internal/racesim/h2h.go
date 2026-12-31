@@ -410,7 +410,7 @@ func RunH2H(config *H2HConfig, stop *atomic.Bool) (H2HReport, error) {
 	if trials <= 0 {
 		trials = DefaultH2HTrials
 	}
-	pairs, err := buildPairedSavedRaces(config)
+	pairs, err := buildPairedSavedRaces(config.Rounds, &config.ContestantA, &config.ContestantB)
 	if err != nil {
 		return H2HReport{}, err
 	}
@@ -484,17 +484,18 @@ func h2hSkillCounts(skills []veteran.Skill) []H2HSkillCount {
 	return counts
 }
 
-// buildPairedSavedRaces returns, for each round, two saved races that differ only in the runner
-// under test, who is contestant A in one and contestant B in the other. The runner under test is
-// the player's runner that A or B is, otherwise the first of the player's runners. A teammate of
-// the same chara as either contestant is replaced by the same other runner of the player's team in
-// both races, because a race never holds a chara twice. Popularity is recomputed for every runner
-// from the grade and stats of the field, so it is a valid ranking in each race.
-func buildPairedSavedRaces(config *H2HConfig) ([]pairedRace, error) {
-	rounds := make([]h2hRound, len(config.Rounds))
+// buildPairedSavedRaces returns, for each team round, two saved races that differ only in the
+// runner under test, who is contestant a in one and contestant b in the other. The runner under
+// test is the player's runner that a or b is, otherwise the first of the player's runners. A
+// teammate of the same chara as either contestant is replaced by the same other runner of the
+// player's team in both races, because a race never holds a chara twice. Popularity is recomputed
+// for every runner from the grade and stats of the field, so it is a valid ranking in each race.
+// The Skill Optimizer seats its candidate and the runner it replaces the same way.
+func buildPairedSavedRaces(teamRounds []TeamRound, a, b *Contestant) ([]pairedRace, error) {
+	rounds := make([]h2hRound, len(teamRounds))
 	for r := range rounds {
 		round := &rounds[r]
-		if err := json.Unmarshal(config.Rounds[r].SavedRace, &round.saved); err != nil {
+		if err := json.Unmarshal(teamRounds[r].SavedRace, &round.saved); err != nil {
 			return nil, fmt.Errorf("head-to-head run: decode round %d: %w", r, err)
 		}
 		round.horses = make([]teamTrialHorse, len(round.saved.Runners))
@@ -509,7 +510,6 @@ func buildPairedSavedRaces(config *H2HConfig) ([]pairedRace, error) {
 		}
 	}
 
-	a, b := &config.ContestantA, &config.ContestantB
 	pairs := make([]pairedRace, len(rounds))
 	for r := range rounds {
 		round := &rounds[r]

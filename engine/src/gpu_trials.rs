@@ -321,8 +321,8 @@ fn run_on_gpu(
     Ok((scorer.baseline_score, scorer.baseline_wins, races_simulated))
 }
 
-/// Runs every trial of the H2H lobbies (side A, then side B) on the GPU V2 backend and stores them in `sinks`. Returns
-/// the number of races simulated, or None on failure, after which the caller clears `sinks` and runs on the CPU.
+/// Runs every trial of the loadout lobbies (each loadout in turn) on the GPU V2 backend and stores them in `sinks`.
+/// Returns the number of races simulated, or None on failure, after which the caller clears `sinks` and runs on the CPU.
 pub fn run_h2h_batch(
     data: &'static GameData,
     lobbies: &[PreparedLobby],
@@ -777,7 +777,7 @@ impl ChunkScorer for SkillScorer<'_> {
     }
 }
 
-/// Scores the trials of the tested runners of an H2H comparison.
+/// Scores the trials of the tested runner with each loadout.
 struct H2HScorer<'a, 's> {
     data: &'a GameData,
     lobbies: &'a [PreparedLobby],

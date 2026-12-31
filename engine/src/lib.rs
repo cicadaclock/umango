@@ -24,7 +24,7 @@ use uma_race_sim::sim::tick;
 static ALLOCATOR: ArenaAllocator = ArenaAllocator;
 
 /// Version of this interface, checked by the application when it loads the library.
-const INTERFACE_VERSION: u32 = 11;
+const INTERFACE_VERSION: u32 = 12;
 
 /// HP that runs out within this many meters of the goal does not count as running out short of the goal.
 const HP_OUT_GOAL_MARGIN: f32 = 0.1;
@@ -226,8 +226,8 @@ pub struct SkillBatchOutput {
     tallies: *mut SkillTally,
 }
 
-/// One H2H lobby: a round's course and conditions with the gate order, moods and race seeds that both sides share. The
-/// application holds the same layout.
+/// One H2H lobby: a round's course and conditions with the gate order, moods and race seeds that every loadout
+/// shares. The application holds the same layout.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct H2HLobby {
@@ -246,15 +246,40 @@ pub struct H2HLobby {
     pub seed_count: usize,
 }
 
-/// The saved races and tested runners of both sides of an H2H comparison by round, and the lobbies to run. The
-/// application holds the same layout.
+/// One skill of a loadout. The application holds the same layout.
 #[repr(C)]
-pub struct H2HBatch {
-    pub races_a: *const *const RaceInput,
-    pub races_b: *const *const RaceInput,
-    pub runners_a: *const usize,
-    pub runners_b: *const usize,
+#[derive(Clone, Copy)]
+pub struct LoadoutSkill {
+    pub skill_id: i32,
+    pub level: i32,
+}
+
+/// One build of the runner under test: its skills, running style and field variant. The application holds the same
+/// layout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Loadout {
+    /// Complete final skill list of the runner under test. Null keeps the prepared race's own skills.
+    pub skills: *const LoadoutSkill,
+    pub skill_count: usize,
+    /// Running style override (1..=4), or 0 to keep the prepared race's style.
+    pub running_style: i32,
+    /// Field variant index (row of `races`, e.g. for popularity/grade variants or teammate side).
+    pub variant: u32,
+}
+
+/// The saved races of each field variant by round, the tested runner of each round, the loadouts to try and the lobbies
+/// that every loadout runs. The application holds the same layout.
+#[repr(C)]
+pub struct LoadoutBatch {
+    /// Prepared races laid out as `races[variant * round_count + round]`.
+    pub races: *const *const RaceInput,
+    /// Index in the saved race of the runner under test for each round (`runners[round]`).
+    pub runners: *const usize,
     pub round_count: usize,
+    pub variant_count: usize,
+    pub loadouts: *const Loadout,
+    pub loadout_count: usize,
     pub lobbies: *const H2HLobby,
     pub lobby_count: usize,
     pub score_rules: *const ScoreRules,
@@ -281,7 +306,7 @@ pub struct H2HTrialOutcome {
     pub flags: u32,
 }
 
-/// What one skill of a tested runner did across the trials of one side. The application holds the same layout.
+/// What one skill of a tested runner did across the trials of one loadout. The application holds the same layout.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct H2HSkillCount {
@@ -294,17 +319,18 @@ pub struct H2HSkillCount {
     pub total_points: i64,
 }
 
-/// What `racesim_run_h2h_batch` stores. The application supplies every array and the skill ids of `skills_a` and
-/// `skills_b`. The application holds the same layout.
+/// What `racesim_run_loadout_batch` stores. The application supplies every array and the skill ids of `skills`. The
+/// application holds the same layout.
 #[repr(C)]
-pub struct H2HBatchOutput {
-    pub outcomes_a: *mut H2HTrialOutcome,
-    pub outcomes_b: *mut H2HTrialOutcome,
+pub struct LoadoutBatchOutput {
+    /// Outcomes laid out loadout-major: `outcomes[m * trial_count + t]`.
+    pub outcomes: *mut H2HTrialOutcome,
     pub trial_count: usize,
-    pub skills_a: *mut H2HSkillCount,
-    pub skill_a_count: usize,
-    pub skills_b: *mut H2HSkillCount,
-    pub skill_b_count: usize,
+    /// Optional per-skill activation counts laid out loadout-major: `skills[m * skill_stride ..]`.
+    /// Skill IDs are prefilled by caller; skill_id == 0 marks unused trailing slots.
+    /// If `skills` is null or `skill_stride == 0`, per-skill counting is skipped cleanly.
+    pub skills: *mut H2HSkillCount,
+    pub skill_stride: usize,
     pub races_simulated: u64,
     pub used_gpu: u32,
     pub _pad: u32,
@@ -323,12 +349,13 @@ pub(crate) struct H2HRecord {
     pub(crate) last_spurt_start: f32,
 }
 
-/// Where H2H trials go: the outcomes and skill counts of side A, then side B.
+/// Where loadout trials go: the outcomes and skill counts of each loadout in turn.
 pub(crate) struct H2HSinks<'a> {
-    /// Index of the first trial of each H2H lobby, the same on both sides.
+    /// Index of the first trial of each lobby, the same for every loadout.
     first_trials: Vec<usize>,
-    outcomes: [&'a mut [H2HTrialOutcome]; 2],
-    counts: [&'a mut [H2HSkillCount]; 2],
+    outcomes: Vec<&'a mut [H2HTrialOutcome]>,
+    /// Empty for every loadout when the application does not count skills.
+    counts: Vec<&'a mut [H2HSkillCount]>,
 }
 
 impl H2HSinks<'_> {
@@ -342,9 +369,9 @@ impl H2HSinks<'_> {
         }
     }
 
-    /// Scores seed `seed` of prepared lobby `lobby_idx` (the lobbies of side A, then side B) and stores the outcome.
-    /// `skills` holds each skill of the tested runner with its skill events and whether it took effect, which adds to
-    /// the skill counts of the side.
+    /// Scores seed `seed` of prepared lobby `lobby_idx` (every lobby of the first loadout, then the next) and stores the
+    /// outcome. `skills` holds each skill of the tested runner with its skill events and whether it took effect, which
+    /// adds to the skill counts of the loadout.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn store(
         &mut self,
@@ -356,7 +383,7 @@ impl H2HSinks<'_> {
         rules: &ScoreRules,
         data: &GameData,
     ) {
-        let (side, round_lobby) = (lobby_idx / self.first_trials.len(), lobby_idx % self.first_trials.len());
+        let (loadout, round_lobby) = (lobby_idx / self.first_trials.len(), lobby_idx % self.first_trials.len());
         let entry = &lobby.input.horses[lobby.gate];
         let finish_order = record.finish_order;
         let mut o = H2HTrialOutcome { finish_order, ..Default::default() };
@@ -393,7 +420,7 @@ impl H2HSinks<'_> {
         if record.positioning_bits & 2 != 0 {
             o.positioning_score += rules.positioning[1];
         }
-        let counts = &mut *self.counts[side];
+        let counts = &mut *self.counts[loadout];
         for (skill_id, events, activated) in skills {
             let level = entry.skills.iter().find(|skill| skill.skill_id == skill_id).map_or(1, |skill| skill.level);
             let points = skill_event_value(skill_id, level, rules, data) * events as i32;
@@ -427,7 +454,7 @@ impl H2HSinks<'_> {
             + o.strong_start_score
             + o.positioning_score
             + o.rushed_score;
-        self.outcomes[side][self.first_trials[round_lobby] + seed] = o;
+        self.outcomes[loadout][self.first_trials[round_lobby] + seed] = o;
     }
 }
 
@@ -947,41 +974,64 @@ unsafe fn borrow_mut<'a, T>(items: *mut T, count: usize) -> &'a mut [T] {
     unsafe { std::slice::from_raw_parts_mut(items, count) }
 }
 
-/// Runs every seed of every lobby of `batch` for the tested runner of side A and of side B, each in its own saved race
-/// of the lobby's round with the lobby's course, conditions, gate order and moods, and stores the scored outcome of
-/// each trial and the skill counts of each side in `output`. Trial `k` of a side is seed `k` of the lobbies laid end to
-/// end. Uses the GPU when available, otherwise CPU threads. Returns 0 on success.
+/// Runs every seed of every lobby of `batch` for the tested runner with each loadout, each in the saved race of the
+/// loadout's variant for the lobby's round with the lobby's course, conditions, gate order and moods, and stores the
+/// scored outcome of each trial and the skill counts of each loadout in `output`. Trial `k` of a loadout is seed `k` of
+/// the lobbies laid end to end, so every loadout runs the same seeds. Uses the GPU when available, otherwise CPU
+/// threads. Returns 0 on success.
 ///
 /// # Safety
 /// `data` must come from `racesim_open`, and every race of `batch` from `racesim_prepare_saved_race`. The arrays of
 /// `batch` and `batch.score_rules` must be readable for their counts, and the arrays of `output` writable for theirs.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn racesim_run_h2h_batch(
+pub unsafe extern "C" fn racesim_run_loadout_batch(
     data: *const GameData,
-    batch: *const H2HBatch,
-    output: *mut H2HBatchOutput,
+    batch: *const LoadoutBatch,
+    output: *mut LoadoutBatchOutput,
 ) -> i32 {
     guarded(1, || {
         let (data, batch, output) = unsafe { (&*data, &*batch, &mut *output) };
-        let rounds = batch.round_count;
-        let sides = unsafe {
-            [
-                (borrow(batch.races_a, rounds), borrow(batch.runners_a, rounds)),
-                (borrow(batch.races_b, rounds), borrow(batch.runners_b, rounds)),
-            ]
-        };
+        let (rounds, variants) = (batch.round_count, batch.variant_count);
+        if batch.races.is_null()
+            || batch.runners.is_null()
+            || batch.loadouts.is_null()
+            || batch.lobbies.is_null()
+            || batch.score_rules.is_null()
+            || output.outcomes.is_null()
+        {
+            return Err("a loadout batch lacks its races, runners, loadouts, lobbies, score rules or outcomes".to_string());
+        }
+        if rounds == 0 || variants == 0 || batch.loadout_count == 0 || batch.lobby_count == 0 {
+            return Err(format!(
+                "a loadout batch of {rounds} rounds, {variants} variants, {} loadouts and {} lobbies has nothing to run",
+                batch.loadout_count, batch.lobby_count
+            ));
+        }
+        let races = unsafe { borrow(batch.races, variants * rounds) };
+        let runners = unsafe { borrow(batch.runners, rounds) };
+        let loadouts = unsafe { borrow(batch.loadouts, batch.loadout_count) };
         let raw_lobbies = unsafe { borrow(batch.lobbies, batch.lobby_count) };
         let rules = unsafe { &*batch.score_rules };
         let stop = unsafe { batch.stop.as_ref() };
         let trials: usize = raw_lobbies.iter().map(|lobby| lobby.seed_count).sum();
         if trials != output.trial_count {
-            return Err(format!("{trials} H2H trials cannot fill {} outcomes", output.trial_count));
+            return Err(format!("{trials} loadout trials cannot fill {} outcomes", output.trial_count));
         }
         if let Some(lobby) = raw_lobbies.iter().find(|lobby| lobby.round_index as usize >= rounds) {
-            return Err(format!("H2H lobby of round {} is past the last of {rounds} rounds", lobby.round_index));
+            return Err(format!("lobby of round {} is past the last of {rounds} rounds", lobby.round_index));
         }
-        let mut lobbies = Vec::with_capacity(2 * raw_lobbies.len());
-        for (races, runners) in sides {
+        if let Some(loadout) = loadouts.iter().find(|loadout| loadout.variant as usize >= variants) {
+            return Err(format!("loadout of variant {} is past the last of {variants} variants", loadout.variant));
+        }
+        if let Some(loadout) = loadouts.iter().find(|loadout| !(0..=4).contains(&loadout.running_style)) {
+            return Err(format!("loadout running style {} is not 0 to 4", loadout.running_style));
+        }
+        let mut lobbies = Vec::with_capacity(loadouts.len() * raw_lobbies.len());
+        for loadout in loadouts {
+            let skills: Option<Vec<_>> = (!loadout.skills.is_null()).then(|| {
+                let skills = unsafe { borrow(loadout.skills, loadout.skill_count) };
+                skills.iter().map(|skill| SkillInput { skill_id: skill.skill_id, level: skill.level }).collect()
+            });
             for lobby in raw_lobbies {
                 let round = lobby.round_index as usize;
                 let conditions = SkillLobby {
@@ -994,22 +1044,27 @@ pub unsafe extern "C" fn racesim_run_h2h_batch(
                     seeds: lobby.seeds,
                     seed_count: lobby.seed_count,
                 };
-                let (mut input, gate) = varied_lobby(unsafe { &*races[round] }, runners[round], &conditions);
+                let base = unsafe { &*races[loadout.variant as usize * rounds + round] };
+                let (mut input, gate) = varied_lobby(base, runners[round], &conditions);
                 for (horse, &index) in input.horses.iter_mut().zip(&lobby.gate_order) {
                     if lobby.moods[index as usize] != 0 {
                         horse.motivation = lobby.moods[index as usize] as i32;
                     }
                 }
-                let seeds = if lobby.seed_count == 0 {
-                    Vec::new()
-                } else {
-                    unsafe { std::slice::from_raw_parts(lobby.seeds, lobby.seed_count) }.to_vec()
-                };
+                if let Some(skills) = &skills {
+                    input.horses[gate].skills = skills.clone();
+                }
+                if loadout.running_style != 0 {
+                    input.horses[gate].running_style = loadout.running_style;
+                }
+                let seeds = unsafe { borrow(lobby.seeds, lobby.seed_count) }.to_vec();
                 lobbies.push(PreparedLobby { input, gate, distance: 0, border_time: 0.0, seeds, active_skills: Vec::new() });
             }
         }
+        // Distance and standard time depend on the course alone, so the first loadout's lobbies give them to all
+        let (first, rest) = lobbies.split_at_mut(raw_lobbies.len());
         for_each_on_threads(
-            lobbies.iter_mut(),
+            first.iter_mut(),
             || (),
             |_, lobby| {
                 // SAFETY: `unused_race` ends with this closure, and only primitive values leave it.
@@ -1019,6 +1074,10 @@ pub unsafe extern "C" fn racesim_run_h2h_batch(
                 lobby.border_time = unused_race.info.border_time_scaled;
             },
         )?;
+        for (lobby, course) in rest.iter_mut().zip(first.iter().cycle()) {
+            lobby.distance = course.distance;
+            lobby.border_time = course.border_time;
+        }
         let first_trials = raw_lobbies
             .iter()
             .scan(0, |next, lobby| {
@@ -1027,12 +1086,13 @@ pub unsafe extern "C" fn racesim_run_h2h_batch(
                 Some(first)
             })
             .collect();
-        let mut sinks = unsafe {
-            H2HSinks {
-                first_trials,
-                outcomes: [borrow_mut(output.outcomes_a, trials), borrow_mut(output.outcomes_b, trials)],
-                counts: [borrow_mut(output.skills_a, output.skill_a_count), borrow_mut(output.skills_b, output.skill_b_count)],
-            }
+        let stride = if output.skills.is_null() { 0 } else { output.skill_stride };
+        let outcomes = unsafe { borrow_mut(output.outcomes, loadouts.len() * trials) };
+        let counts = unsafe { borrow_mut(output.skills, loadouts.len() * stride) };
+        let mut sinks = H2HSinks {
+            first_trials,
+            outcomes: per_loadout(outcomes, loadouts.len(), trials),
+            counts: per_loadout(counts, loadouts.len(), stride),
         };
         sinks.clear();
         let sinks = Mutex::new(sinks);
@@ -1052,6 +1112,14 @@ pub unsafe extern "C" fn racesim_run_h2h_batch(
         output.used_gpu = 0;
         Ok(0)
     })
+}
+
+/// Splits an output array into `count` runs of `stride` items, one per loadout, all empty when `stride` is 0.
+fn per_loadout<T>(items: &mut [T], count: usize, stride: usize) -> Vec<&mut [T]> {
+    if stride == 0 {
+        return (0..count).map(|_| &mut [][..]).collect();
+    }
+    items.chunks_mut(stride).collect()
 }
 
 /// Runs H2H trials, each a prepared lobby and the index of its seed, on processor threads and stores them in `sinks`.

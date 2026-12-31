@@ -13,7 +13,7 @@ import (
 
 const (
 	// Interface version of the engine library that this package calls
-	interfaceVersion = 11
+	interfaceVersion = 12
 	// Longest failure text that this package reads from the library
 	errorTextCapacity = 1024
 )
@@ -25,7 +25,7 @@ type Engine struct {
 	// Game data that the library holds
 	data uintptr
 
-	prepare, release, run, releaseSkillSpans, possibleSkills, skillTrialsUseGpu, runSkillBatch, runH2HBatch, lastError *syscall.LazyProc
+	prepare, release, run, releaseSkillSpans, possibleSkills, skillTrialsUseGpu, runSkillBatch, runLoadoutBatch, lastError *syscall.LazyProc
 }
 
 // skillLobbyRequest is a SkillLobby in the layout of the library's SkillLobby
@@ -94,33 +94,53 @@ type h2hLobbyRequest struct {
 	seedCount                                                     uintptr
 }
 
-// h2hBatchRequest is an H2HBatch in the layout of the library's H2HBatch
-type h2hBatchRequest struct {
-	racesA, racesB     *uintptr
-	runnersA, runnersB *uintptr
-	roundCount         uintptr
-	lobbies            *h2hLobbyRequest
-	lobbyCount         uintptr
-	scoreRules         *ScoreRules
-	stop               *uint32
+// loadoutRequest is a Loadout in the layout of the library's Loadout
+type loadoutRequest struct {
+	skills       *LoadoutSkill
+	skillCount   uintptr
+	runningStyle int32
+	variant      uint32
 }
 
-// h2hBatchOutput is what the library stores for one head-to-head batch, in the layout of its
-// H2HBatchOutput
-type h2hBatchOutput struct {
-	outcomesA, outcomesB *H2HTrialOutcome
-	trialCount           uintptr
-	skillsA              *H2HSkillCount
-	skillACount          uintptr
-	skillsB              *H2HSkillCount
-	skillBCount          uintptr
-	racesSimulated       uint64
-	usedGPU              uint32
-	_                    uint32
+// loadoutBatchRequest is a LoadoutBatch in the layout of the library's LoadoutBatch
+type loadoutBatchRequest struct {
+	races        *uintptr
+	runners      *uintptr
+	roundCount   uintptr
+	variantCount uintptr
+	loadouts     *loadoutRequest
+	loadoutCount uintptr
+	lobbies      *h2hLobbyRequest
+	lobbyCount   uintptr
+	scoreRules   *ScoreRules
+	stop         *uint32
 }
 
-// request builds the library layout for an H2HBatch along with the backing lobby request slice
-func (b *H2HBatch) request() (h2hBatchRequest, []h2hLobbyRequest) {
+// loadoutBatchOutput is what the library stores for one loadout batch, in the layout of its
+// LoadoutBatchOutput
+type loadoutBatchOutput struct {
+	outcomes       *H2HTrialOutcome
+	trialCount     uintptr
+	skills         *H2HSkillCount
+	skillStride    uintptr
+	racesSimulated uint64
+	usedGPU        uint32
+	_              uint32
+}
+
+// request builds the library layout for a LoadoutBatch along with the backing loadout and lobby
+// request slices
+func (b *LoadoutBatch) request() (loadoutBatchRequest, []loadoutRequest, []h2hLobbyRequest) {
+	loadouts := make([]loadoutRequest, len(b.Loadouts))
+	for i := range b.Loadouts {
+		l := &b.Loadouts[i]
+		loadouts[i] = loadoutRequest{
+			skills:       unsafe.SliceData(l.Skills),
+			skillCount:   uintptr(len(l.Skills)),
+			runningStyle: l.RunningStyle,
+			variant:      l.Variant,
+		}
+	}
 	lobbies := make([]h2hLobbyRequest, len(b.Lobbies))
 	for i := range b.Lobbies {
 		l := &b.Lobbies[i]
@@ -137,18 +157,19 @@ func (b *H2HBatch) request() (h2hBatchRequest, []h2hLobbyRequest) {
 			seedCount:       uintptr(len(l.Seeds)),
 		}
 	}
-	req := h2hBatchRequest{
-		racesA:     (*uintptr)(unsafe.Pointer(unsafe.SliceData(b.RacesA))),
-		racesB:     (*uintptr)(unsafe.Pointer(unsafe.SliceData(b.RacesB))),
-		runnersA:   (*uintptr)(unsafe.Pointer(unsafe.SliceData(b.RunnersA))),
-		runnersB:   (*uintptr)(unsafe.Pointer(unsafe.SliceData(b.RunnersB))),
-		roundCount: uintptr(len(b.RacesA)),
-		lobbies:    unsafe.SliceData(lobbies),
-		lobbyCount: uintptr(len(lobbies)),
-		scoreRules: b.Rules,
-		stop:       b.Stop,
+	req := loadoutBatchRequest{
+		races:        (*uintptr)(unsafe.Pointer(unsafe.SliceData(b.Races))),
+		runners:      (*uintptr)(unsafe.Pointer(unsafe.SliceData(b.Runners))),
+		roundCount:   uintptr(len(b.Runners)),
+		variantCount: uintptr(len(b.Races) / len(b.Runners)),
+		loadouts:     unsafe.SliceData(loadouts),
+		loadoutCount: uintptr(len(loadouts)),
+		lobbies:      unsafe.SliceData(lobbies),
+		lobbyCount:   uintptr(len(lobbies)),
+		scoreRules:   b.Rules,
+		stop:         b.Stop,
 	}
-	return req, lobbies
+	return req, loadouts, lobbies
 }
 
 // trialOutput is what the library stores for one run, in the layout of its TrialOutput
@@ -178,20 +199,20 @@ func Open(files Files) (*Engine, error) {
 		possibleSkills:    library.NewProc("racesim_possible_skills"),
 		skillTrialsUseGpu: library.NewProc("racesim_skill_trials_use_gpu"),
 		runSkillBatch:     library.NewProc("racesim_run_skill_batch"),
-		runH2HBatch:       library.NewProc("racesim_run_h2h_batch"),
+		runLoadoutBatch:   library.NewProc("racesim_run_loadout_batch"),
 		lastError:         library.NewProc("racesim_last_error"),
 	}
 	procs := [...]*syscall.LazyProc{
 		version, open, e.prepare, e.release, e.run, e.releaseSkillSpans, e.possibleSkills, e.skillTrialsUseGpu,
-		e.runSkillBatch, e.runH2HBatch, e.lastError,
+		e.runSkillBatch, e.runLoadoutBatch, e.lastError,
 	}
 	for _, proc := range procs {
 		if err := proc.Find(); err != nil {
 			return nil, fmt.Errorf("race engine library has no function %s: %w", proc.Name, err)
 		}
 	}
-	if found, _, _ := version.Call(); found != interfaceVersion {
-		return nil, fmt.Errorf("race engine library has interface version %d, expected %d", found, interfaceVersion)
+	if found, _, _ := version.Call(); uint32(found) != interfaceVersion {
+		return nil, fmt.Errorf("race engine library has interface version %d, expected %d", uint32(found), interfaceVersion)
 	}
 	directory := files.DataPath()
 	e.data, _, _ = open.Call(uintptr(unsafe.Pointer(unsafe.StringData(directory))), uintptr(len(directory)))
@@ -242,7 +263,7 @@ func (e *Engine) Run(race PreparedRace, seeds []int32, outcomes []RunnerOutcome)
 		uintptr(len(seeds)),
 		uintptr(unsafe.Pointer(&output)),
 	)
-	if status != 0 {
+	if int32(status) != 0 {
 		return nil, fmt.Errorf("run race: %w", e.lastFailure())
 	}
 	defer e.releaseSkillSpans.Call(uintptr(unsafe.Pointer(output.skillSpans)), output.skillSpanCount)
@@ -263,7 +284,7 @@ func (e *Engine) PossibleSkills(race PreparedRace, batch *SkillBatch, possible [
 	)
 	runtime.KeepAlive(batch)
 	runtime.KeepAlive(lobbies)
-	if status != 0 {
+	if int32(status) != 0 {
 		return fmt.Errorf("find possible skills: %w", e.lastFailure())
 	}
 	return nil
@@ -291,7 +312,7 @@ func (e *Engine) RunSkillBatch(race PreparedRace, batch *SkillBatch, tallies []S
 	runtime.KeepAlive(batch)
 	runtime.KeepAlive(lobbies)
 	runtime.KeepAlive(tallies)
-	if status != 0 {
+	if int32(status) != 0 {
 		return SkillBatchResult{}, fmt.Errorf("run skill batch: %w", e.lastFailure())
 	}
 	return SkillBatchResult{
@@ -301,39 +322,36 @@ func (e *Engine) RunSkillBatch(race PreparedRace, batch *SkillBatch, tallies []S
 	}, nil
 }
 
-// RunH2HBatch simulates every seed of every lobby twice, once with the runner of race A and once
-// with the runner of race B in the same gate, conditions and field. Both outcome slices hold one
-// element per seed, lobby by lobby in seed order. skillsA and skillsB hold the skills of each
-// runner on entry, and the library fills in the activation counts of the skills it finds.
-func (e *Engine) RunH2HBatch(batch *H2HBatch, outcomesA, outcomesB []H2HTrialOutcome, skillsA, skillsB []H2HSkillCount) (H2HBatchResult, error) {
-	req, lobbies := batch.request()
-	out := h2hBatchOutput{
-		outcomesA:   unsafe.SliceData(outcomesA),
-		outcomesB:   unsafe.SliceData(outcomesB),
-		trialCount:  uintptr(len(outcomesA)),
-		skillsA:     unsafe.SliceData(skillsA),
-		skillACount: uintptr(len(skillsA)),
-		skillsB:     unsafe.SliceData(skillsB),
-		skillBCount: uintptr(len(skillsB)),
+// RunLoadoutBatch simulates every seed of every lobby once for each loadout of the batch, each in
+// the field of the loadout's variant with the same gate, conditions, moods and seeds. outcomes holds
+// one run of trials per loadout, each lobby by lobby in seed order. skills holds skillStride counts
+// per loadout with the skill IDs filled in, ID 0 marking unused slots, and the library fills in the
+// activation counts of the skills it finds. A skillStride of 0 skips the skill counts.
+func (e *Engine) RunLoadoutBatch(batch *LoadoutBatch, outcomes []H2HTrialOutcome, skills []H2HSkillCount, skillStride int) (LoadoutBatchResult, error) {
+	loadouts, rounds := len(batch.Loadouts), len(batch.Runners)
+	if loadouts == 0 || rounds == 0 || len(batch.Races)%rounds != 0 || len(outcomes)%loadouts != 0 || skillStride < 0 || len(skills) < skillStride*loadouts {
+		return LoadoutBatchResult{}, fmt.Errorf("run loadout batch: %d races, %d rounds, %d loadouts, %d outcomes and %d skill counts of stride %d do not fit together",
+			len(batch.Races), rounds, loadouts, len(outcomes), len(skills), skillStride)
 	}
-	status, _, _ := e.runH2HBatch.Call(
+	req, loadoutReqs, lobbies := batch.request()
+	out := loadoutBatchOutput{
+		outcomes:    unsafe.SliceData(outcomes),
+		trialCount:  uintptr(len(outcomes) / loadouts),
+		skills:      unsafe.SliceData(skills),
+		skillStride: uintptr(skillStride),
+	}
+	status, _, _ := e.runLoadoutBatch.Call(
 		e.data,
 		uintptr(unsafe.Pointer(&req)),
 		uintptr(unsafe.Pointer(&out)),
 	)
 	runtime.KeepAlive(batch)
+	runtime.KeepAlive(loadoutReqs)
 	runtime.KeepAlive(lobbies)
-	runtime.KeepAlive(outcomesA)
-	runtime.KeepAlive(outcomesB)
-	runtime.KeepAlive(skillsA)
-	runtime.KeepAlive(skillsB)
-	if status != 0 {
-		return H2HBatchResult{}, fmt.Errorf("run head-to-head batch: %w", e.lastFailure())
+	runtime.KeepAlive(outcomes)
+	runtime.KeepAlive(skills)
+	if int32(status) != 0 {
+		return LoadoutBatchResult{}, fmt.Errorf("run loadout batch: %w", e.lastFailure())
 	}
-	return H2HBatchResult{
-		RacesSimulated: int(out.racesSimulated),
-		UsedGPU:        out.usedGPU != 0,
-		SkillsA:        min(int(out.skillACount), len(skillsA)),
-		SkillsB:        min(int(out.skillBCount), len(skillsB)),
-	}, nil
+	return LoadoutBatchResult{RacesSimulated: int(out.racesSimulated), UsedGPU: out.usedGPU != 0}, nil
 }

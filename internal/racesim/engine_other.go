@@ -47,7 +47,7 @@ func (*Engine) RunSkillBatch(PreparedRace, *SkillBatch, []SkillTally) (SkillBatc
 	return SkillBatchResult{}, errUnsupported
 }
 
-// RunH2HBatch reports that this platform cannot load the engine library
-func (*Engine) RunH2HBatch(*H2HBatch, []H2HTrialOutcome, []H2HTrialOutcome, []H2HSkillCount, []H2HSkillCount) (H2HBatchResult, error) {
-	return H2HBatchResult{}, errUnsupported
+// RunLoadoutBatch reports that this platform cannot load the engine library
+func (*Engine) RunLoadoutBatch(*LoadoutBatch, []H2HTrialOutcome, []H2HSkillCount, int) (LoadoutBatchResult, error) {
+	return LoadoutBatchResult{}, errUnsupported
 }

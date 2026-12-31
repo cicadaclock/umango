@@ -333,7 +333,7 @@ func TestH2HBuildPairedSavedRaces(t *testing.T) {
 			RunningStyle: 3, FinalGrade: 8, Skills: []veteran.Skill{{SkillId: 100021, Level: 1}},
 		},
 	}
-	pairs, err := buildPairedSavedRaces(config)
+	pairs, err := buildPairedSavedRaces(config.Rounds, &config.ContestantA, &config.ContestantB)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -458,7 +458,7 @@ func TestGpuCpuH2HBatchParity(t *testing.T) {
 		t.Skipf("no saved team trial rounds: %v", err)
 	}
 	runChild := func(device string) string {
-		cmd := exec.Command("go", "test", "-v", "-run", "^TestGpuCpuH2HBatchParity$", ".")
+		cmd := exec.Command("go", "test", "-count=1", "-v", "-run", "^TestGpuCpuH2HBatchParity$", ".")
 		cmd.Env = append(os.Environ(), "UMANGO_PARITY_CHILD=1", "RACESIM_DEVICE="+device)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
