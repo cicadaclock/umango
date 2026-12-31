@@ -26,6 +26,7 @@ import (
 	"github.com/cicadaclock/umango/internal/data"
 	"github.com/cicadaclock/umango/internal/logo"
 	"github.com/cicadaclock/umango/internal/races"
+	"github.com/cicadaclock/umango/internal/veteran"
 	fontapi "github.com/go-text/typesetting/font"
 	ot "github.com/go-text/typesetting/font/opentype"
 	"golang.org/x/sync/errgroup"
@@ -57,6 +58,7 @@ const (
 const (
 	tabTeamTrials = iota
 	tabVeteranList
+	tabHeadToHead
 	tabSimulator
 	tabSkillAnalysis
 	tabCount
@@ -66,6 +68,7 @@ var (
 	tabTitles = [tabCount]string{
 		tabTeamTrials:    "TT Chart",
 		tabVeteranList:   "Veteran List",
+		tabHeadToHead:    "Head-to-Head",
 		tabSimulator:     "Simulator",
 		tabSkillAnalysis: "Skill Analysis",
 	}
@@ -148,12 +151,34 @@ type loadResult struct {
 	shaper     *text.Shaper
 	dataStore  *data.DataStore
 	teamTrials *teamTrialsPage
+	// Auto-loaded veterans from the default path, nil if absent or unreadable
+	vets *veteran.VeteranSlice
 	// Directory of the team trial result files
 	resultsDir string
 	err        error
 }
 
-// load reads master.mdb and the team trial results concurrently and builds the TT page
+// loadDefaultVeterans reads ~/Documents/Saved races/veterans.json if it exists, returning nil otherwise
+func loadDefaultVeterans() *veteran.VeteranSlice {
+	path, err := veteran.DefaultFilePath()
+	if err != nil {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	vets, err := veteran.Decode(f)
+	if err != nil {
+		log.Printf("auto-load veterans: %v", err)
+		return nil
+	}
+	return vets
+}
+
+// load reads master.mdb, the default veterans file and the team trial results concurrently and
+// builds the TT page
 func load(fontData []byte) loadResult {
 	var (
 		result    loadResult
@@ -163,6 +188,7 @@ func load(fontData []byte) loadResult {
 	g.Go(func() (err error) { result.shaper, err = newShaper(fontData, true); return })
 	g.Go(func() (err error) { result.dataStore, err = data.Init(); return })
 	g.Go(func() (err error) { result.resultsDir, resultSet, err = loadTeamTrialResults(); return })
+	g.Go(func() error { result.vets = loadDefaultVeterans(); return nil })
 	if err := g.Wait(); err != nil {
 		return loadResult{err: err}
 	}
@@ -180,6 +206,7 @@ type screen struct {
 	activeTab     int
 	teamTrials    *teamTrialsPage
 	veterans      *veteranPage
+	headToHead    *headToHeadPage
 	simulator     *simulatorPage
 	skillAnalysis *skillAnalysisPage
 	// TT page data reloaded by the results watcher, holding at most one pending reload
@@ -220,6 +247,12 @@ func run(fontData []byte, shaper *text.Shaper) error {
 				s.applyLoad(result)
 			case loaded := <-s.reloads:
 				s.teamTrials.applyData(loaded)
+				if s.veterans != nil {
+					s.veterans.applyTTSummary(loaded.summary)
+				}
+				if s.headToHead != nil {
+					s.headToHead.applyTTSummary(loaded.summary)
+				}
 			default:
 			}
 			gtx := app.NewContext(&ops, e)
@@ -239,8 +272,18 @@ func (s *screen) applyLoad(result loadResult) {
 	}
 	s.theme.Shaper = result.shaper
 	s.teamTrials = result.teamTrials
-	s.veterans = newVeteranPage(result.dataStore)
 	engines := &engineHolder{}
+	openH2H := func(idA, idB int) {
+		s.headToHead.openWithSelection(idA, idB)
+		s.activeTab = tabHeadToHead
+	}
+	s.teamTrials.onOpenH2H = openH2H
+	s.veterans = newVeteranPage(result.dataStore, result.vets, result.teamTrials.summary, func(vets *veteran.VeteranSlice) {
+		s.headToHead.applyVeterans(vets)
+	}, openH2H)
+	s.headToHead = newHeadToHeadPage(result.dataStore, engines, result.resultsDir, result.vets, result.teamTrials.summary, func(vets *veteran.VeteranSlice) {
+		s.veterans.applyVeterans(vets, newFactorChips(result.dataStore, vets))
+	})
 	s.simulator = newSimulatorPage(result.dataStore, engines)
 	s.skillAnalysis = newSkillAnalysisPage(result.dataStore, engines, result.resultsDir)
 	go watchTeamTrialResults(result.resultsDir, result.dataStore, s.deliverReload)
@@ -278,6 +321,8 @@ func (s *screen) layout(gtx layout.Context) layout.Dimensions {
 				switch s.activeTab {
 				case tabVeteranList:
 					return s.veterans.layout(gtx, s.theme, s.explorer, s.window.Invalidate)
+				case tabHeadToHead:
+					return s.headToHead.layout(gtx, s.theme, s.explorer, s.window.Invalidate)
 				case tabSimulator:
 					return s.simulator.layout(gtx, s.theme, s.explorer, s.window.Invalidate)
 				case tabSkillAnalysis:

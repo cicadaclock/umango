@@ -109,7 +109,7 @@ func (db *DB) RaceInstanceDistances() (map[int]int, error) {
 
 // TeamTrialRace is one race of the team trial pool
 type TeamTrialRace struct {
-	RaceInstanceId, CourseSetId, Distance, Ground int
+	RaceInstanceId, CourseSetId, RaceTrackId, Distance, Ground, Inout int
 }
 
 // RaceCondition is one combination of season, weather and ground condition that a race can draw
@@ -139,14 +139,14 @@ type ScoreRule struct {
 // master.mdb does not mark this pool. Race group 9 holds three instances of each course, and saved
 // team trial results only ever use the third, whose ID is a multiple of 3.
 func (db *DB) TeamTrialPool() ([]TeamTrialRace, error) {
-	result, err := queryRows(db.SqlDB, `SELECT ri.id, rcs.id, rcs.distance, rcs.ground
+	result, err := queryRows(db.SqlDB, `SELECT ri.id, rcs.id, rcs.race_track_id, rcs.distance, rcs.ground, rcs.inout
 		FROM race AS r
 		JOIN race_instance AS ri ON ri.race_id = r.id
 		JOIN race_course_set AS rcs ON rcs.id = r.course_set
 		WHERE r."group" = 9 AND ri.id % 3 = 0
 		ORDER BY rcs.race_track_id, rcs.distance, rcs.id`,
 		func(rows *sql.Rows, r *TeamTrialRace) error {
-			return rows.Scan(&r.RaceInstanceId, &r.CourseSetId, &r.Distance, &r.Ground)
+			return rows.Scan(&r.RaceInstanceId, &r.CourseSetId, &r.RaceTrackId, &r.Distance, &r.Ground, &r.Inout)
 		})
 	if err != nil {
 		return nil, fmt.Errorf("team trial pool: %w", err)

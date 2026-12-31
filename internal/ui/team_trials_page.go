@@ -156,6 +156,9 @@ type teamTrialsPage struct {
 	skillTabs [chosenVetCount]widget.Clickable
 	// Role of the chosen veteran whose skills the skill table shows
 	skillVet int
+	// Opens the Head-to-Head tab with the chosen veteran(s)
+	h2hButton widget.Clickable
+	onOpenH2H func(idA, idB int)
 	// Panel captions, formatted when the rows or the chosen veterans change
 	vetCount, histogramCaption, skillCaption string
 }
@@ -384,6 +387,14 @@ func (p *teamTrialsPage) update(gtx layout.Context) {
 		p.vetView.scrollToTop()
 		p.releaseHiddenVets()
 	}
+	if p.h2hButton.Clicked(gtx) && p.chosen[selectedVet].index >= 0 && p.onOpenH2H != nil {
+		idA := p.chosen[selectedVet].id
+		idB := 0
+		if p.chosen[comparedVet].index >= 0 {
+			idB = p.chosen[comparedVet].id
+		}
+		p.onOpenH2H(idA, idB)
+	}
 	for {
 		e, ok := gtx.Event(key.Filter{Name: key.NameEscape})
 		if !ok {
@@ -510,16 +521,24 @@ func layoutTableToolbar(gtx layout.Context, content layout.Widget) layout.Dimens
 	return dims
 }
 
-// layoutVetToolbar draws the distance filter and the shown veteran count
+// layoutVetToolbar draws the distance filter, the H2H shortcut button and the shown veteran count
 func (p *teamTrialsPage) layoutVetToolbar(
 	gtx layout.Context,
 	theme *material.Theme,
 ) layout.Dimensions {
+	h2hLabel := "Head-to-Head"
+	if p.chosen[comparedVet].index >= 0 {
+		h2hLabel = "Compare Pair H2H"
+	}
 	return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 		layout.Rigid(textLabel(theme, smallTextSize, distanceFilterLabel, colorTextMuted).Layout),
 		layout.Rigid(layout.Spacer{Width: toolbarLabelGap}.Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return p.distanceFilter.layout(gtx, theme)
+		}),
+		layout.Rigid(layout.Spacer{Width: filterGroupGap}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layoutActionButton(gtx, theme, &p.h2hButton, h2hLabel, p.chosen[selectedVet].index < 0)
 		}),
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 			label := textLabel(theme, smallTextSize, p.vetCount, colorTextMuted)

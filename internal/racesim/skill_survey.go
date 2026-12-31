@@ -114,7 +114,7 @@ func newScoreRules(rows []db.ScoreRule) ScoreRules {
 
 // SkillLobby is one base lobby (course, conditions and gate order) with its list of race seeds
 type SkillLobby struct {
-	CourseSetId, RaceInstanceId     int32
+	CourseSetId, RaceInstanceId      int32
 	Season, Weather, GroundCondition int32
 	// Index in the saved race of the runner at each gate
 	GateOrder [MaxRunners]uint8
@@ -268,25 +268,8 @@ func RunSkillSurvey(config *SkillSurveyConfig, stop *atomic.Bool, report func(Sk
 		lobbies = append(lobbies, rounds[r]...)
 	}
 
-	// Mirror stop (*atomic.Bool) into a C-compatible uint32 flag so the engine cancels promptly.
-	var cancelFlag uint32
-	done := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(50 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			if stop.Load() {
-				atomic.StoreUint32(&cancelFlag, 1)
-				return
-			}
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-			}
-		}
-	}()
-	defer close(done)
+	cancelFlag, endMirror := mirrorStop(stop)
+	defer endMirror()
 
 	tallies := make([]SkillTally, len(skillIds))
 	batch := SkillBatch{
@@ -295,7 +278,7 @@ func RunSkillSurvey(config *SkillSurveyConfig, stop *atomic.Bool, report func(Sk
 		ReplacedSkillIds: replacedIds,
 		Lobbies:          lobbies,
 		Rules:            &rules,
-		Stop:             &cancelFlag,
+		Stop:             cancelFlag,
 	}
 	res, err := config.Engine.RunSkillBatch(race, &batch, tallies)
 	if err != nil {
@@ -398,44 +381,8 @@ func buildSurveyRounds(courses []db.TeamTrialRace, config *SkillSurveyConfig, ge
 	runnerCount := config.Round.RunnerCount
 	runnerIndex := config.Runner.Index
 
-	// Sort conditions deterministically so strata align cleanly with seasons and weather
-	conditions := slices.Clone(config.Conditions)
-	slices.SortFunc(conditions, func(a, b db.RaceCondition) int {
-		return cmp.Or(cmp.Compare(a.Season, b.Season), cmp.Compare(a.Weather, b.Weather), cmp.Compare(a.GroundCondition, b.GroundCondition))
-	})
-	totalRate := int64(0)
-	for i := range conditions {
-		totalRate += int64(conditions[i].Rate)
-	}
-
-	// Systematic stratified sampling over [0, totalRate)
-	drawnConds := make([]db.RaceCondition, totalLobbies)
-	for i := range totalLobbies {
-		lo := int64(i) * totalRate / int64(totalLobbies)
-		hi := int64(i+1) * totalRate / int64(totalLobbies)
-		draw := lo
-		if hi > lo {
-			draw += generator.Int64N(hi - lo)
-		}
-		k := 0
-		for k+1 < len(conditions) && draw >= int64(conditions[k].Rate) {
-			draw -= int64(conditions[k].Rate)
-			k++
-		}
-		drawnConds[i] = conditions[k]
-	}
-	generator.Shuffle(totalLobbies, func(a, b int) {
-		drawnConds[a], drawnConds[b] = drawnConds[b], drawnConds[a]
-	})
-
-	// Balanced gate assignment for the runner under test across all lobbies
-	targetGates := make([]int, totalLobbies)
-	for i := range totalLobbies {
-		targetGates[i] = i % runnerCount
-	}
-	generator.Shuffle(totalLobbies, func(a, b int) {
-		targetGates[a], targetGates[b] = targetGates[b], targetGates[a]
-	})
+	drawnConds := drawConditions(config.Conditions, totalLobbies, generator)
+	targetGates := balancedGates(totalLobbies, runnerCount, generator)
 
 	others := make([]uint8, 0, runnerCount-1)
 	for i := range runnerCount {
@@ -482,6 +429,77 @@ func buildSurveyRounds(courses []db.TeamTrialRace, config *SkillSurveyConfig, ge
 		rounds[r] = round
 	}
 	return rounds
+}
+
+// drawConditions returns count conditions in random order whose shares follow the rates of the
+// race_condition rows, by stratified sampling so that each share holds to within one draw
+func drawConditions(conditions []db.RaceCondition, count int, generator *rand.Rand) []db.RaceCondition {
+	// Sort conditions deterministically so strata align cleanly with seasons and weather
+	conditions = slices.Clone(conditions)
+	slices.SortFunc(conditions, func(a, b db.RaceCondition) int {
+		return cmp.Or(cmp.Compare(a.Season, b.Season), cmp.Compare(a.Weather, b.Weather), cmp.Compare(a.GroundCondition, b.GroundCondition))
+	})
+	totalRate := int64(0)
+	for i := range conditions {
+		totalRate += int64(conditions[i].Rate)
+	}
+
+	// Systematic stratified sampling over [0, totalRate)
+	drawn := make([]db.RaceCondition, count)
+	for i := range count {
+		lo := int64(i) * totalRate / int64(count)
+		hi := int64(i+1) * totalRate / int64(count)
+		draw := lo
+		if hi > lo {
+			draw += generator.Int64N(hi - lo)
+		}
+		k := 0
+		for k+1 < len(conditions) && draw >= int64(conditions[k].Rate) {
+			draw -= int64(conditions[k].Rate)
+			k++
+		}
+		drawn[i] = conditions[k]
+	}
+	generator.Shuffle(count, func(a, b int) {
+		drawn[a], drawn[b] = drawn[b], drawn[a]
+	})
+	return drawn
+}
+
+// balancedGates returns count gates in random order, each of the runnerCount gates drawn equally
+// often to within one
+func balancedGates(count, runnerCount int, generator *rand.Rand) []int {
+	gates := make([]int, count)
+	for i := range count {
+		gates[i] = i % runnerCount
+	}
+	generator.Shuffle(count, func(a, b int) {
+		gates[a], gates[b] = gates[b], gates[a]
+	})
+	return gates
+}
+
+// mirrorStop copies stop into a flag that the engine library reads, so that setting stop cancels a
+// long batch promptly. Call the returned function when the batch ends.
+func mirrorStop(stop *atomic.Bool) (*uint32, func()) {
+	flag := new(uint32)
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if stop.Load() {
+				atomic.StoreUint32(flag, 1)
+				return
+			}
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	return flag, func() { close(done) }
 }
 
 // skillPointsBeyondTier returns what a skill costs beyond the lower tier that it would replace

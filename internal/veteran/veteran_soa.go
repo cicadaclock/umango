@@ -6,19 +6,37 @@ import (
 )
 
 type VeteranSlice struct {
-	LocalVeteranId       []int
-	CardId               []int
-	CreateTime           []string
-	RankScore            []int
-	FactorIdArray        [][]int
-	Speed                []int
-	Stamina              []int
-	Power                []int
-	Guts                 []int
-	Wit                  []int
-	SuccessionCharaArray [][]SuccessionChara
-	WinSaddleIdArray     [][]int
-	NicknameIdArray      [][]int
+	LocalVeteranId           []int
+	CardId                   []int
+	CreateTime               []string
+	RankScore                []int
+	FactorIdArray            [][]int
+	SkillArray               [][]Skill
+	Speed                    []int
+	Stamina                  []int
+	Power                    []int
+	Guts                     []int
+	Wit                      []int
+	Rank                     []int
+	Rarity                   []int
+	TalentLevel              []int
+	RunningStyle             []int
+	Fans                     []int
+	Wins                     []int
+	IsLocked                 []int
+	ProperDistanceShort      []int
+	ProperDistanceMile       []int
+	ProperDistanceMiddle     []int
+	ProperDistanceLong       []int
+	ProperRunningStyleNige   []int
+	ProperRunningStyleSenko  []int
+	ProperRunningStyleSashi  []int
+	ProperRunningStyleOikomi []int
+	ProperGroundTurf         []int
+	ProperGroundDirt         []int
+	SuccessionCharaArray     [][]SuccessionChara
+	WinSaddleIdArray         [][]int
+	NicknameIdArray          [][]int
 }
 
 func (s VeteranSlice) Get(i int) Veteran {
@@ -28,11 +46,29 @@ func (s VeteranSlice) Get(i int) Veteran {
 	t.CreateTime = s.CreateTime[i]
 	t.RankScore = s.RankScore[i]
 	t.FactorIdArray = s.FactorIdArray[i]
+	t.SkillArray = s.SkillArray[i]
 	t.Speed = s.Speed[i]
 	t.Stamina = s.Stamina[i]
 	t.Power = s.Power[i]
 	t.Guts = s.Guts[i]
 	t.Wit = s.Wit[i]
+	t.Rank = s.Rank[i]
+	t.Rarity = s.Rarity[i]
+	t.TalentLevel = s.TalentLevel[i]
+	t.RunningStyle = s.RunningStyle[i]
+	t.Fans = s.Fans[i]
+	t.Wins = s.Wins[i]
+	t.IsLocked = s.IsLocked[i]
+	t.ProperDistanceShort = s.ProperDistanceShort[i]
+	t.ProperDistanceMile = s.ProperDistanceMile[i]
+	t.ProperDistanceMiddle = s.ProperDistanceMiddle[i]
+	t.ProperDistanceLong = s.ProperDistanceLong[i]
+	t.ProperRunningStyleNige = s.ProperRunningStyleNige[i]
+	t.ProperRunningStyleSenko = s.ProperRunningStyleSenko[i]
+	t.ProperRunningStyleSashi = s.ProperRunningStyleSashi[i]
+	t.ProperRunningStyleOikomi = s.ProperRunningStyleOikomi[i]
+	t.ProperGroundTurf = s.ProperGroundTurf[i]
+	t.ProperGroundDirt = s.ProperGroundDirt[i]
 	t.SuccessionCharaArray = s.SuccessionCharaArray[i]
 	t.WinSaddleIdArray = s.WinSaddleIdArray[i]
 	t.NicknameIdArray = s.NicknameIdArray[i]
@@ -45,11 +81,29 @@ func (s VeteranSlice) Set(i int, t Veteran) {
 	s.CreateTime[i] = t.CreateTime
 	s.RankScore[i] = t.RankScore
 	s.FactorIdArray[i] = t.FactorIdArray
+	s.SkillArray[i] = t.SkillArray
 	s.Speed[i] = t.Speed
 	s.Stamina[i] = t.Stamina
 	s.Power[i] = t.Power
 	s.Guts[i] = t.Guts
 	s.Wit[i] = t.Wit
+	s.Rank[i] = t.Rank
+	s.Rarity[i] = t.Rarity
+	s.TalentLevel[i] = t.TalentLevel
+	s.RunningStyle[i] = t.RunningStyle
+	s.Fans[i] = t.Fans
+	s.Wins[i] = t.Wins
+	s.IsLocked[i] = t.IsLocked
+	s.ProperDistanceShort[i] = t.ProperDistanceShort
+	s.ProperDistanceMile[i] = t.ProperDistanceMile
+	s.ProperDistanceMiddle[i] = t.ProperDistanceMiddle
+	s.ProperDistanceLong[i] = t.ProperDistanceLong
+	s.ProperRunningStyleNige[i] = t.ProperRunningStyleNige
+	s.ProperRunningStyleSenko[i] = t.ProperRunningStyleSenko
+	s.ProperRunningStyleSashi[i] = t.ProperRunningStyleSashi
+	s.ProperRunningStyleOikomi[i] = t.ProperRunningStyleOikomi
+	s.ProperGroundTurf[i] = t.ProperGroundTurf
+	s.ProperGroundDirt[i] = t.ProperGroundDirt
 	s.SuccessionCharaArray[i] = t.SuccessionCharaArray
 	s.WinSaddleIdArray[i] = t.WinSaddleIdArray
 	s.NicknameIdArray[i] = t.NicknameIdArray
@@ -62,11 +116,29 @@ func (s VeteranSlice) Len() int {
 		len(s.CreateTime),
 		len(s.RankScore),
 		len(s.FactorIdArray),
+		len(s.SkillArray),
 		len(s.Speed),
 		len(s.Stamina),
 		len(s.Power),
 		len(s.Guts),
 		len(s.Wit),
+		len(s.Rank),
+		len(s.Rarity),
+		len(s.TalentLevel),
+		len(s.RunningStyle),
+		len(s.Fans),
+		len(s.Wins),
+		len(s.IsLocked),
+		len(s.ProperDistanceShort),
+		len(s.ProperDistanceMile),
+		len(s.ProperDistanceMiddle),
+		len(s.ProperDistanceLong),
+		len(s.ProperRunningStyleNige),
+		len(s.ProperRunningStyleSenko),
+		len(s.ProperRunningStyleSashi),
+		len(s.ProperRunningStyleOikomi),
+		len(s.ProperGroundTurf),
+		len(s.ProperGroundDirt),
 		len(s.SuccessionCharaArray),
 		len(s.WinSaddleIdArray),
 		len(s.NicknameIdArray),
@@ -80,11 +152,29 @@ func (s VeteranSlice) Cap() int {
 		cap(s.CreateTime),
 		cap(s.RankScore),
 		cap(s.FactorIdArray),
+		cap(s.SkillArray),
 		cap(s.Speed),
 		cap(s.Stamina),
 		cap(s.Power),
 		cap(s.Guts),
 		cap(s.Wit),
+		cap(s.Rank),
+		cap(s.Rarity),
+		cap(s.TalentLevel),
+		cap(s.RunningStyle),
+		cap(s.Fans),
+		cap(s.Wins),
+		cap(s.IsLocked),
+		cap(s.ProperDistanceShort),
+		cap(s.ProperDistanceMile),
+		cap(s.ProperDistanceMiddle),
+		cap(s.ProperDistanceLong),
+		cap(s.ProperRunningStyleNige),
+		cap(s.ProperRunningStyleSenko),
+		cap(s.ProperRunningStyleSashi),
+		cap(s.ProperRunningStyleOikomi),
+		cap(s.ProperGroundTurf),
+		cap(s.ProperGroundDirt),
 		cap(s.SuccessionCharaArray),
 		cap(s.WinSaddleIdArray),
 		cap(s.NicknameIdArray),
@@ -93,41 +183,123 @@ func (s VeteranSlice) Cap() int {
 
 func (s VeteranSlice) Slice(low, high, max int) VeteranSlice {
 	return VeteranSlice{
-		LocalVeteranId:       s.LocalVeteranId[low:high:max],
-		CardId:               s.CardId[low:high:max],
-		CreateTime:           s.CreateTime[low:high:max],
-		RankScore:            s.RankScore[low:high:max],
-		FactorIdArray:        s.FactorIdArray[low:high:max],
-		Speed:                s.Speed[low:high:max],
-		Stamina:              s.Stamina[low:high:max],
-		Power:                s.Power[low:high:max],
-		Guts:                 s.Guts[low:high:max],
-		Wit:                  s.Wit[low:high:max],
-		SuccessionCharaArray: s.SuccessionCharaArray[low:high:max],
-		WinSaddleIdArray:     s.WinSaddleIdArray[low:high:max],
-		NicknameIdArray:      s.NicknameIdArray[low:high:max],
+		LocalVeteranId:           s.LocalVeteranId[low:high:max],
+		CardId:                   s.CardId[low:high:max],
+		CreateTime:               s.CreateTime[low:high:max],
+		RankScore:                s.RankScore[low:high:max],
+		FactorIdArray:            s.FactorIdArray[low:high:max],
+		SkillArray:               s.SkillArray[low:high:max],
+		Speed:                    s.Speed[low:high:max],
+		Stamina:                  s.Stamina[low:high:max],
+		Power:                    s.Power[low:high:max],
+		Guts:                     s.Guts[low:high:max],
+		Wit:                      s.Wit[low:high:max],
+		Rank:                     s.Rank[low:high:max],
+		Rarity:                   s.Rarity[low:high:max],
+		TalentLevel:              s.TalentLevel[low:high:max],
+		RunningStyle:             s.RunningStyle[low:high:max],
+		Fans:                     s.Fans[low:high:max],
+		Wins:                     s.Wins[low:high:max],
+		IsLocked:                 s.IsLocked[low:high:max],
+		ProperDistanceShort:      s.ProperDistanceShort[low:high:max],
+		ProperDistanceMile:       s.ProperDistanceMile[low:high:max],
+		ProperDistanceMiddle:     s.ProperDistanceMiddle[low:high:max],
+		ProperDistanceLong:       s.ProperDistanceLong[low:high:max],
+		ProperRunningStyleNige:   s.ProperRunningStyleNige[low:high:max],
+		ProperRunningStyleSenko:  s.ProperRunningStyleSenko[low:high:max],
+		ProperRunningStyleSashi:  s.ProperRunningStyleSashi[low:high:max],
+		ProperRunningStyleOikomi: s.ProperRunningStyleOikomi[low:high:max],
+		ProperGroundTurf:         s.ProperGroundTurf[low:high:max],
+		ProperGroundDirt:         s.ProperGroundDirt[low:high:max],
+		SuccessionCharaArray:     s.SuccessionCharaArray[low:high:max],
+		WinSaddleIdArray:         s.WinSaddleIdArray[low:high:max],
+		NicknameIdArray:          s.NicknameIdArray[low:high:max],
 	}
 }
 
 func (s VeteranSlice) Grow(n int) VeteranSlice {
 	return VeteranSlice{
-		LocalVeteranId:       slices.Grow(s.LocalVeteranId, n),
-		CardId:               slices.Grow(s.CardId, n),
-		CreateTime:           slices.Grow(s.CreateTime, n),
-		RankScore:            slices.Grow(s.RankScore, n),
-		FactorIdArray:        slices.Grow(s.FactorIdArray, n),
-		Speed:                slices.Grow(s.Speed, n),
-		Stamina:              slices.Grow(s.Stamina, n),
-		Power:                slices.Grow(s.Power, n),
-		Guts:                 slices.Grow(s.Guts, n),
-		Wit:                  slices.Grow(s.Wit, n),
-		SuccessionCharaArray: slices.Grow(s.SuccessionCharaArray, n),
-		WinSaddleIdArray:     slices.Grow(s.WinSaddleIdArray, n),
-		NicknameIdArray:      slices.Grow(s.NicknameIdArray, n),
+		LocalVeteranId:           slices.Grow(s.LocalVeteranId, n),
+		CardId:                   slices.Grow(s.CardId, n),
+		CreateTime:               slices.Grow(s.CreateTime, n),
+		RankScore:                slices.Grow(s.RankScore, n),
+		FactorIdArray:            slices.Grow(s.FactorIdArray, n),
+		SkillArray:               slices.Grow(s.SkillArray, n),
+		Speed:                    slices.Grow(s.Speed, n),
+		Stamina:                  slices.Grow(s.Stamina, n),
+		Power:                    slices.Grow(s.Power, n),
+		Guts:                     slices.Grow(s.Guts, n),
+		Wit:                      slices.Grow(s.Wit, n),
+		Rank:                     slices.Grow(s.Rank, n),
+		Rarity:                   slices.Grow(s.Rarity, n),
+		TalentLevel:              slices.Grow(s.TalentLevel, n),
+		RunningStyle:             slices.Grow(s.RunningStyle, n),
+		Fans:                     slices.Grow(s.Fans, n),
+		Wins:                     slices.Grow(s.Wins, n),
+		IsLocked:                 slices.Grow(s.IsLocked, n),
+		ProperDistanceShort:      slices.Grow(s.ProperDistanceShort, n),
+		ProperDistanceMile:       slices.Grow(s.ProperDistanceMile, n),
+		ProperDistanceMiddle:     slices.Grow(s.ProperDistanceMiddle, n),
+		ProperDistanceLong:       slices.Grow(s.ProperDistanceLong, n),
+		ProperRunningStyleNige:   slices.Grow(s.ProperRunningStyleNige, n),
+		ProperRunningStyleSenko:  slices.Grow(s.ProperRunningStyleSenko, n),
+		ProperRunningStyleSashi:  slices.Grow(s.ProperRunningStyleSashi, n),
+		ProperRunningStyleOikomi: slices.Grow(s.ProperRunningStyleOikomi, n),
+		ProperGroundTurf:         slices.Grow(s.ProperGroundTurf, n),
+		ProperGroundDirt:         slices.Grow(s.ProperGroundDirt, n),
+		SuccessionCharaArray:     slices.Grow(s.SuccessionCharaArray, n),
+		WinSaddleIdArray:         slices.Grow(s.WinSaddleIdArray, n),
+		NicknameIdArray:          slices.Grow(s.NicknameIdArray, n),
+	}
+}
+
+type SkillSlice struct {
+	SkillId []int
+	Level   []int
+}
+
+func (s SkillSlice) Get(i int) Skill {
+	var t Skill
+	t.SkillId = s.SkillId[i]
+	t.Level = s.Level[i]
+	return t
+}
+
+func (s SkillSlice) Set(i int, t Skill) {
+	s.SkillId[i] = t.SkillId
+	s.Level[i] = t.Level
+}
+
+func (s SkillSlice) Len() int {
+	return min(
+		len(s.SkillId),
+		len(s.Level),
+	)
+}
+
+func (s SkillSlice) Cap() int {
+	return min(
+		cap(s.SkillId),
+		cap(s.Level),
+	)
+}
+
+func (s SkillSlice) Slice(low, high, max int) SkillSlice {
+	return SkillSlice{
+		SkillId: s.SkillId[low:high:max],
+		Level:   s.Level[low:high:max],
+	}
+}
+
+func (s SkillSlice) Grow(n int) SkillSlice {
+	return SkillSlice{
+		SkillId: slices.Grow(s.SkillId, n),
+		Level:   slices.Grow(s.Level, n),
 	}
 }
 
 type SuccessionCharaSlice struct {
+	CardId           []int
 	FactorIdArray    [][]int
 	WinSaddleIdArray [][]int
 	PositionId       []int
@@ -135,6 +307,7 @@ type SuccessionCharaSlice struct {
 
 func (s SuccessionCharaSlice) Get(i int) SuccessionChara {
 	var t SuccessionChara
+	t.CardId = s.CardId[i]
 	t.FactorIdArray = s.FactorIdArray[i]
 	t.WinSaddleIdArray = s.WinSaddleIdArray[i]
 	t.PositionId = s.PositionId[i]
@@ -142,6 +315,7 @@ func (s SuccessionCharaSlice) Get(i int) SuccessionChara {
 }
 
 func (s SuccessionCharaSlice) Set(i int, t SuccessionChara) {
+	s.CardId[i] = t.CardId
 	s.FactorIdArray[i] = t.FactorIdArray
 	s.WinSaddleIdArray[i] = t.WinSaddleIdArray
 	s.PositionId[i] = t.PositionId
@@ -149,6 +323,7 @@ func (s SuccessionCharaSlice) Set(i int, t SuccessionChara) {
 
 func (s SuccessionCharaSlice) Len() int {
 	return min(
+		len(s.CardId),
 		len(s.FactorIdArray),
 		len(s.WinSaddleIdArray),
 		len(s.PositionId),
@@ -157,6 +332,7 @@ func (s SuccessionCharaSlice) Len() int {
 
 func (s SuccessionCharaSlice) Cap() int {
 	return min(
+		cap(s.CardId),
 		cap(s.FactorIdArray),
 		cap(s.WinSaddleIdArray),
 		cap(s.PositionId),
@@ -165,6 +341,7 @@ func (s SuccessionCharaSlice) Cap() int {
 
 func (s SuccessionCharaSlice) Slice(low, high, max int) SuccessionCharaSlice {
 	return SuccessionCharaSlice{
+		CardId:           s.CardId[low:high:max],
 		FactorIdArray:    s.FactorIdArray[low:high:max],
 		WinSaddleIdArray: s.WinSaddleIdArray[low:high:max],
 		PositionId:       s.PositionId[low:high:max],
@@ -173,6 +350,7 @@ func (s SuccessionCharaSlice) Slice(low, high, max int) SuccessionCharaSlice {
 
 func (s SuccessionCharaSlice) Grow(n int) SuccessionCharaSlice {
 	return SuccessionCharaSlice{
+		CardId:           slices.Grow(s.CardId, n),
 		FactorIdArray:    slices.Grow(s.FactorIdArray, n),
 		WinSaddleIdArray: slices.Grow(s.WinSaddleIdArray, n),
 		PositionId:       slices.Grow(s.PositionId, n),

@@ -113,6 +113,16 @@ func (dataStore *DataStore) TotalSkillPoints(skillIds []int) int {
 	return total
 }
 
+// SkillName returns the name of a skill ID
+func (dataStore *DataStore) SkillName(id int) string {
+	return dataStore.skillNames[id]
+}
+
+// SkillRarity returns the rarity of a skill ID
+func (dataStore *DataStore) SkillRarity(id int) int {
+	return dataStore.skillRarities[id]
+}
+
 // SkillNames returns the name of each skill ID
 func (dataStore *DataStore) SkillNames(ids []int) []string {
 	result := make([]string, 0, len(ids))

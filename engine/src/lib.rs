@@ -24,7 +24,7 @@ use uma_race_sim::sim::tick;
 static ALLOCATOR: ArenaAllocator = ArenaAllocator;
 
 /// Version of this interface, checked by the application when it loads the library.
-const INTERFACE_VERSION: u32 = 10;
+const INTERFACE_VERSION: u32 = 11;
 
 /// HP that runs out within this many meters of the goal does not count as running out short of the goal.
 const HP_OUT_GOAL_MARGIN: f32 = 0.1;
@@ -41,6 +41,17 @@ pub(crate) const MARGIN_LENGTH_LIMITS: [f32; 20] =
 
 /// Start delay in seconds below which a start counts as a strong start.
 pub(crate) const STRONG_START_DELAY: f32 = 0.02;
+
+/// Bit flags in `H2HTrialOutcome.flags`.
+pub(crate) const H2H_FLAG_FULL_SPURT: u32 = 1 << 0;
+pub(crate) const H2H_FLAG_HP_OUT: u32 = 1 << 1;
+pub(crate) const H2H_FLAG_RUSHED: u32 = 1 << 2;
+pub(crate) const H2H_FLAG_STRONG_START: u32 = 1 << 3;
+pub(crate) const H2H_FLAG_LATE_START: u32 = 1 << 4;
+
+/// Distance in meters into the final leg within which a last spurt counts as a full spurt.
+/// Matches `internal/races/race_decoder.go` (`spurtStartTolerance = 10`).
+pub(crate) const FULL_SPURT_TOLERANCE: f32 = 10.0;
 
 /// Target time brackets, each 0.1 second wide, of which the last holds every faster time.
 pub(crate) const LAST_TARGET_TIME_BRACKET: i32 = 20;
@@ -215,6 +226,211 @@ pub struct SkillBatchOutput {
     tallies: *mut SkillTally,
 }
 
+/// One H2H lobby: a round's course and conditions with the gate order, moods and race seeds that both sides share. The
+/// application holds the same layout.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct H2HLobby {
+    pub round_index: u32,
+    pub course_set_id: i32,
+    pub race_instance_id: i32,
+    pub season: i32,
+    pub weather: i32,
+    pub ground_condition: i32,
+    /// Mood override per runner in base race index order: 0 keeps recorded mood, 1..=5 overrides motivation.
+    pub moods: [u8; MAX_RUNNERS],
+    /// Index in the base race of the runner at each gate.
+    pub gate_order: [u8; MAX_RUNNERS],
+    pub _pad: [u8; 4],
+    pub seeds: *const i32,
+    pub seed_count: usize,
+}
+
+/// The saved races and tested runners of both sides of an H2H comparison by round, and the lobbies to run. The
+/// application holds the same layout.
+#[repr(C)]
+pub struct H2HBatch {
+    pub races_a: *const *const RaceInput,
+    pub races_b: *const *const RaceInput,
+    pub runners_a: *const usize,
+    pub runners_b: *const usize,
+    pub round_count: usize,
+    pub lobbies: *const H2HLobby,
+    pub lobby_count: usize,
+    pub score_rules: *const ScoreRules,
+    pub stop: *const std::sync::atomic::AtomicU32,
+}
+
+/// The team trial score of the tested runner in one H2H trial, by part, with what happened in the race. The
+/// application holds the same layout.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct H2HTrialOutcome {
+    pub total_score: i32,
+    pub place_score: i32,
+    pub margin_score: i32,
+    pub target_time_score: i32,
+    pub long_shot_score: i32,
+    pub unique_skill_score: i32,
+    pub rare_skill_score: i32,
+    pub normal_skill_score: i32,
+    pub strong_start_score: i32,
+    pub positioning_score: i32,
+    pub rushed_score: i32,
+    pub finish_order: i32,
+    pub flags: u32,
+}
+
+/// What one skill of a tested runner did across the trials of one side. The application holds the same layout.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct H2HSkillCount {
+    pub skill_id: i32,
+    pub _pad: i32,
+    /// Trials in which the skill took effect.
+    pub activations: u64,
+    /// Skill events, each of which scores.
+    pub events: u64,
+    pub total_points: i64,
+}
+
+/// What `racesim_run_h2h_batch` stores. The application supplies every array and the skill ids of `skills_a` and
+/// `skills_b`. The application holds the same layout.
+#[repr(C)]
+pub struct H2HBatchOutput {
+    pub outcomes_a: *mut H2HTrialOutcome,
+    pub outcomes_b: *mut H2HTrialOutcome,
+    pub trial_count: usize,
+    pub skills_a: *mut H2HSkillCount,
+    pub skill_a_count: usize,
+    pub skills_b: *mut H2HSkillCount,
+    pub skill_b_count: usize,
+    pub races_simulated: u64,
+    pub used_gpu: u32,
+    pub _pad: u32,
+}
+
+/// What a finished H2H race recorded of the tested runner that its outcome reads, from a CPU race or GPU planes.
+pub(crate) struct H2HRecord {
+    pub(crate) finish_order: i32,
+    /// Seconds between the winner and the runner in second place.
+    pub(crate) second_gap: f32,
+    pub(crate) finish_time_scaled: f32,
+    pub(crate) rushed_seconds: f32,
+    pub(crate) start_delay: f32,
+    pub(crate) positioning_bits: u32,
+    pub(crate) final_hp: f32,
+    pub(crate) last_spurt_start: f32,
+}
+
+/// Where H2H trials go: the outcomes and skill counts of side A, then side B.
+pub(crate) struct H2HSinks<'a> {
+    /// Index of the first trial of each H2H lobby, the same on both sides.
+    first_trials: Vec<usize>,
+    outcomes: [&'a mut [H2HTrialOutcome]; 2],
+    counts: [&'a mut [H2HSkillCount]; 2],
+}
+
+impl H2HSinks<'_> {
+    /// Zeroes every outcome and count, keeping the skill ids.
+    fn clear(&mut self) {
+        for outcomes in &mut self.outcomes {
+            outcomes.fill(H2HTrialOutcome::default());
+        }
+        for count in self.counts.iter_mut().flat_map(|counts| counts.iter_mut()) {
+            *count = H2HSkillCount { skill_id: count.skill_id, ..Default::default() };
+        }
+    }
+
+    /// Scores seed `seed` of prepared lobby `lobby_idx` (the lobbies of side A, then side B) and stores the outcome.
+    /// `skills` holds each skill of the tested runner with its skill events and whether it took effect, which adds to
+    /// the skill counts of the side.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn store(
+        &mut self,
+        lobby_idx: usize,
+        seed: usize,
+        lobby: &PreparedLobby,
+        record: &H2HRecord,
+        skills: impl Iterator<Item = (i32, u32, bool)>,
+        rules: &ScoreRules,
+        data: &GameData,
+    ) {
+        let (side, round_lobby) = (lobby_idx / self.first_trials.len(), lobby_idx % self.first_trials.len());
+        let entry = &lobby.input.horses[lobby.gate];
+        let finish_order = record.finish_order;
+        let mut o = H2HTrialOutcome { finish_order, ..Default::default() };
+        o.place_score = rules.place.get(finish_order as usize).copied().unwrap_or(0);
+        if finish_order == 0 {
+            let lengths = record.second_gap * LENGTHS_PER_SECOND;
+            let margin = MARGIN_LENGTH_LIMITS.iter().position(|&limit| lengths < limit).unwrap_or(MARGIN_LENGTH_LIMITS.len());
+            o.margin_score = rules.margin[margin];
+        }
+        if finish_order < rules.long_shot_place && entry.popularity >= rules.long_shot_popularity {
+            o.long_shot_score = rules.long_shot;
+        }
+        // The game compares with the standard course time rounded up to a tenth of a second
+        let standard_tenths = (lobby.border_time as f64 * 10.0).ceil();
+        let tenths_under = (standard_tenths - record.finish_time_scaled as f64 * 10.0).floor() as i32;
+        if tenths_under > 0 {
+            o.target_time_score = rules.target_time[tenths_under.min(LAST_TARGET_TIME_BRACKET) as usize];
+        }
+        if record.rushed_seconds > 0.0 {
+            // The first second of a rush does not count
+            o.rushed_score = rules.rushed + rules.rushed_per_second * (record.rushed_seconds as i32 - 1).max(0);
+            o.flags |= H2H_FLAG_RUSHED;
+        }
+        if record.start_delay < STRONG_START_DELAY {
+            o.strong_start_score = rules.strong_start;
+            o.flags |= H2H_FLAG_STRONG_START;
+        }
+        if record.start_delay > DT {
+            o.flags |= H2H_FLAG_LATE_START;
+        }
+        if record.positioning_bits & 1 != 0 {
+            o.positioning_score += rules.positioning[0];
+        }
+        if record.positioning_bits & 2 != 0 {
+            o.positioning_score += rules.positioning[1];
+        }
+        let counts = &mut *self.counts[side];
+        for (skill_id, events, activated) in skills {
+            let level = entry.skills.iter().find(|skill| skill.skill_id == skill_id).map_or(1, |skill| skill.level);
+            let points = skill_event_value(skill_id, level, rules, data) * events as i32;
+            match data.skills.get(&skill_id).map_or(0, |skill| skill.rarity) {
+                RARITY_NORMAL => o.normal_skill_score += points,
+                RARITY_RARE | RARITY_EVOLVED => o.rare_skill_score += points,
+                RARITY_FIRST_UNIQUE..=RARITY_LAST_UNIQUE => o.unique_skill_score += points,
+                _ => {}
+            }
+            if let Some(count) = counts.iter_mut().find(|count| count.skill_id == skill_id) {
+                count.activations += activated as u64;
+                count.events += events as u64;
+                count.total_points += points as i64;
+            }
+        }
+        // A last spurt from the start of the final leg, or just past it, is a full spurt, reckoned as the race decoder does
+        let past = record.last_spurt_start - lobby.distance as f32 * 2.0 / 3.0;
+        if past >= 0.0 && past < FULL_SPURT_TOLERANCE {
+            o.flags |= H2H_FLAG_FULL_SPURT;
+        }
+        if record.final_hp <= 0.0 {
+            o.flags |= H2H_FLAG_HP_OUT;
+        }
+        o.total_score = o.place_score
+            + o.margin_score
+            + o.target_time_score
+            + o.long_shot_score
+            + o.unique_skill_score
+            + o.rare_skill_score
+            + o.normal_skill_score
+            + o.strong_start_score
+            + o.positioning_score
+            + o.rushed_score;
+        self.outcomes[side][self.first_trials[round_lobby] + seed] = o;
+    }
+}
+
 /// What the runner under test did in one race with no added skill.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct BaselineOutcome {
@@ -237,9 +453,7 @@ struct SkillOutcome {
 pub(crate) struct PreparedLobby {
     pub(crate) input: RaceInput,
     pub(crate) gate: usize,
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) distance: i32,
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) border_time: f32,
     pub(crate) seeds: Vec<i32>,
     /// Indices into `skill_ids` / `replaced_skill_ids` that can activate on this specific lobby.
@@ -715,6 +929,185 @@ fn run_skill_batch_cpu(
     }
 
     Ok((baseline_score, baseline_wins, races_simulated))
+}
+
+/// Borrows an array of the application, which may be null when empty.
+unsafe fn borrow<'a, T>(items: *const T, count: usize) -> &'a [T] {
+    if count == 0 {
+        return &[];
+    }
+    unsafe { std::slice::from_raw_parts(items, count) }
+}
+
+/// Borrows an array of the application, which may be null when empty.
+unsafe fn borrow_mut<'a, T>(items: *mut T, count: usize) -> &'a mut [T] {
+    if count == 0 {
+        return &mut [];
+    }
+    unsafe { std::slice::from_raw_parts_mut(items, count) }
+}
+
+/// Runs every seed of every lobby of `batch` for the tested runner of side A and of side B, each in its own saved race
+/// of the lobby's round with the lobby's course, conditions, gate order and moods, and stores the scored outcome of
+/// each trial and the skill counts of each side in `output`. Trial `k` of a side is seed `k` of the lobbies laid end to
+/// end. Uses the GPU when available, otherwise CPU threads. Returns 0 on success.
+///
+/// # Safety
+/// `data` must come from `racesim_open`, and every race of `batch` from `racesim_prepare_saved_race`. The arrays of
+/// `batch` and `batch.score_rules` must be readable for their counts, and the arrays of `output` writable for theirs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn racesim_run_h2h_batch(
+    data: *const GameData,
+    batch: *const H2HBatch,
+    output: *mut H2HBatchOutput,
+) -> i32 {
+    guarded(1, || {
+        let (data, batch, output) = unsafe { (&*data, &*batch, &mut *output) };
+        let rounds = batch.round_count;
+        let sides = unsafe {
+            [
+                (borrow(batch.races_a, rounds), borrow(batch.runners_a, rounds)),
+                (borrow(batch.races_b, rounds), borrow(batch.runners_b, rounds)),
+            ]
+        };
+        let raw_lobbies = unsafe { borrow(batch.lobbies, batch.lobby_count) };
+        let rules = unsafe { &*batch.score_rules };
+        let stop = unsafe { batch.stop.as_ref() };
+        let trials: usize = raw_lobbies.iter().map(|lobby| lobby.seed_count).sum();
+        if trials != output.trial_count {
+            return Err(format!("{trials} H2H trials cannot fill {} outcomes", output.trial_count));
+        }
+        if let Some(lobby) = raw_lobbies.iter().find(|lobby| lobby.round_index as usize >= rounds) {
+            return Err(format!("H2H lobby of round {} is past the last of {rounds} rounds", lobby.round_index));
+        }
+        let mut lobbies = Vec::with_capacity(2 * raw_lobbies.len());
+        for (races, runners) in sides {
+            for lobby in raw_lobbies {
+                let round = lobby.round_index as usize;
+                let conditions = SkillLobby {
+                    course_set_id: lobby.course_set_id,
+                    race_instance_id: lobby.race_instance_id,
+                    season: lobby.season,
+                    weather: lobby.weather,
+                    ground_condition: lobby.ground_condition,
+                    gate_order: lobby.gate_order,
+                    seeds: lobby.seeds,
+                    seed_count: lobby.seed_count,
+                };
+                let (mut input, gate) = varied_lobby(unsafe { &*races[round] }, runners[round], &conditions);
+                for (horse, &index) in input.horses.iter_mut().zip(&lobby.gate_order) {
+                    if lobby.moods[index as usize] != 0 {
+                        horse.motivation = lobby.moods[index as usize] as i32;
+                    }
+                }
+                let seeds = if lobby.seed_count == 0 {
+                    Vec::new()
+                } else {
+                    unsafe { std::slice::from_raw_parts(lobby.seeds, lobby.seed_count) }.to_vec()
+                };
+                lobbies.push(PreparedLobby { input, gate, distance: 0, border_time: 0.0, seeds, active_skills: Vec::new() });
+            }
+        }
+        for_each_on_threads(
+            lobbies.iter_mut(),
+            || (),
+            |_, lobby| {
+                // SAFETY: `unused_race` ends with this closure, and only primitive values leave it.
+                let _scope = unsafe { arena::open_scope() };
+                let unused_race = race::init(&lobby.input, data);
+                lobby.distance = unused_race.info.race_course_set.distance;
+                lobby.border_time = unused_race.info.border_time_scaled;
+            },
+        )?;
+        let first_trials = raw_lobbies
+            .iter()
+            .scan(0, |next, lobby| {
+                let first = *next;
+                *next += lobby.seed_count;
+                Some(first)
+            })
+            .collect();
+        let mut sinks = unsafe {
+            H2HSinks {
+                first_trials,
+                outcomes: [borrow_mut(output.outcomes_a, trials), borrow_mut(output.outcomes_b, trials)],
+                counts: [borrow_mut(output.skills_a, output.skill_a_count), borrow_mut(output.skills_b, output.skill_b_count)],
+            }
+        };
+        sinks.clear();
+        let sinks = Mutex::new(sinks);
+
+        #[cfg(feature = "gpu")]
+        if gpu_trials::available(data) {
+            if let Some(races_simulated) = gpu_trials::run_h2h_batch(data, &lobbies, rules, stop, &sinks) {
+                output.races_simulated = races_simulated;
+                output.used_gpu = 1;
+                return Ok(0);
+            }
+            sinks.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+        }
+
+        let trials = lobbies.iter().enumerate().flat_map(|(idx, lobby)| (0..lobby.seeds.len()).map(move |seed| (idx, seed)));
+        output.races_simulated = run_h2h_trials_on_cpu(data, &lobbies, trials, rules, stop, &sinks)?;
+        output.used_gpu = 0;
+        Ok(0)
+    })
+}
+
+/// Runs H2H trials, each a prepared lobby and the index of its seed, on processor threads and stores them in `sinks`.
+/// Returns the number of races run, which falls short of the trials when `stop` is set.
+pub(crate) fn run_h2h_trials_on_cpu(
+    data: &GameData,
+    lobbies: &[PreparedLobby],
+    trials: impl Iterator<Item = (usize, usize)> + Send,
+    rules: &ScoreRules,
+    stop: Option<&std::sync::atomic::AtomicU32>,
+    sinks: &Mutex<H2HSinks>,
+) -> Result<u64, String> {
+    let races = std::sync::atomic::AtomicU64::new(0);
+    for_each_on_threads(
+        trials,
+        || (),
+        |_, (lobby_idx, seed)| {
+            if stop.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed) != 0) {
+                return;
+            }
+            let lobby = &lobbies[lobby_idx];
+            let gate = lobby.gate;
+            let mut input = lobby.input.clone();
+            input.random_seed = lobby.seeds[seed];
+            // SAFETY: The race ends with this closure, and the input is older than the scope.
+            let _scope = unsafe { arena::open_scope() };
+            let mut race = started_race(&input, data);
+            while !tick::step(&mut race) {}
+            tick::finish(&mut race);
+            let recorder = &race.recorder;
+            let result = &recorder.results[gate];
+            let rushed = recorder.spans.iter().filter(|span| span.horse == gate && span.kind == span_kind::RUSHED);
+            let record = H2HRecord {
+                finish_order: result.finish_order,
+                second_gap: recorder.results.iter().find(|r| r.finish_order == 1).map_or(0.0, |r| r.finish_diff_time),
+                finish_time_scaled: result.finish_time_scaled,
+                rushed_seconds: rushed.map(|span| span.end - span.start).sum(),
+                start_delay: result.start_delay_time,
+                positioning_bits: race.horses[gate].positioning_bits,
+                final_hp: race.horses[gate].hp,
+                last_spurt_start: result.last_spurt_start_distance,
+            };
+            // The same counts as the GPU keeps for each skill of the runner: skill events, and effect spans
+            let skills = race.horses[gate].skill_manager.skills.iter().map(|skill| {
+                let is_event = |e: &&uma_race_sim::api::Event| {
+                    e.kind == event_kind::SKILL && e.params[0] == gate as i32 && e.params[1] == skill.id
+                };
+                let events = recorder.events.iter().filter(is_event).count() as u32;
+                let activated = recorder.skill_spans.iter().any(|span| span.horse == gate && span.skill_id == skill.id);
+                (skill.id, events, activated)
+            });
+            sinks.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).store(lobby_idx, seed, lobby, &record, skills, rules, data);
+            races.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        },
+    )?;
+    Ok(races.into_inner())
 }
 
 /// Returns the base race of a lobby and the gate of the runner under test, with positioning tracking enabled.

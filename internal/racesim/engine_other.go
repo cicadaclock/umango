@@ -46,3 +46,8 @@ func (*Engine) RunsSkillTrialsOnGpu() bool {
 func (*Engine) RunSkillBatch(PreparedRace, *SkillBatch, []SkillTally) (SkillBatchResult, error) {
 	return SkillBatchResult{}, errUnsupported
 }
+
+// RunH2HBatch reports that this platform cannot load the engine library
+func (*Engine) RunH2HBatch(*H2HBatch, []H2HTrialOutcome, []H2HTrialOutcome, []H2HSkillCount, []H2HSkillCount) (H2HBatchResult, error) {
+	return H2HBatchResult{}, errUnsupported
+}

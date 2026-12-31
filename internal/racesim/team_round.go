@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -40,6 +41,8 @@ type TeamRunner struct {
 	// Index of the runner in the saved race
 	Index   int
 	CharaId int
+	// Veteran ID, unique within the player's account
+	TrainedCharaId int
 	// Skills that the runner learned
 	SkillIds []int
 }
@@ -67,11 +70,18 @@ type teamTrialResult struct {
 
 // teamTrialHorse holds the fields of one runner of a team trial round that this package reads
 type teamTrialHorse struct {
-	TeamId       int `json:"team_id"`
-	TeamMemberId int `json:"team_member_id"`
-	FrameOrder   int `json:"frame_order"`
-	CharaId      int `json:"chara_id"`
-	Skills       []struct {
+	TeamId         int `json:"team_id"`
+	TeamMemberId   int `json:"team_member_id"`
+	FrameOrder     int `json:"frame_order"`
+	CharaId        int `json:"chara_id"`
+	TrainedCharaId int `json:"trained_chara_id"`
+	FinalGrade     int `json:"final_grade"`
+	Speed          int `json:"speed"`
+	Stamina        int `json:"stamina"`
+	Power          int `json:"pow"`
+	Guts           int `json:"guts"`
+	Wit            int `json:"wiz"`
+	Skills         []struct {
 		Id int `json:"skill_id"`
 	} `json:"skill_array"`
 }
@@ -121,6 +131,44 @@ func ReadLatestTeamRounds(directory string) ([]TeamRound, error) {
 		return nil, fmt.Errorf("decode %s: %w", filepath.Base(latest), err)
 	}
 	return rounds, nil
+}
+
+// ReadRecentTeamRounds returns the rounds of the newest maxFiles readable team trial result files
+// in a folder, grouped by category with the newest round first. A file that cannot be read is
+// logged and skipped.
+func ReadRecentTeamRounds(directory string, maxFiles int) (map[int][]TeamRound, error) {
+	paths, err := filepath.Glob(filepath.Join(directory, teamTrialFilePattern))
+	if err != nil {
+		return nil, fmt.Errorf("list team trial results: %w", err)
+	}
+	if len(paths) == 0 {
+		return nil, errors.New("no saved team trial results")
+	}
+	slices.Sort(paths)
+	slices.Reverse(paths)
+	byCategory := make(map[int][]TeamRound, 5)
+	read := 0
+	for _, path := range paths {
+		if read == maxFiles {
+			break
+		}
+		file, err := os.ReadFile(path)
+		if err != nil {
+			log.Printf("read %s: %v", filepath.Base(path), err)
+			continue
+		}
+		rounds, err := decodeTeamRounds(file)
+		if err != nil {
+			log.Printf("decode %s: %v", filepath.Base(path), err)
+			continue
+		}
+		read++
+		// Newest round first within the file as well as across files
+		for _, round := range slices.Backward(rounds) {
+			byCategory[round.Category] = append(byCategory[round.Category], round)
+		}
+	}
+	return byCategory, nil
 }
 
 // decodeTeamRounds returns the rounds of a team trial result file
@@ -192,7 +240,12 @@ func playerTeam(horses []teamTrialHorse, order []int) []TeamRunner {
 		}
 		position, _ := slices.BinarySearch(members, horses[h].TeamMemberId)
 		members = slices.Insert(members, position, horses[h].TeamMemberId)
-		team = slices.Insert(team, position, TeamRunner{Index: index, CharaId: horses[h].CharaId, SkillIds: skillIds})
+		team = slices.Insert(team, position, TeamRunner{
+			Index:          index,
+			CharaId:        horses[h].CharaId,
+			TrainedCharaId: horses[h].TrainedCharaId,
+			SkillIds:       skillIds,
+		})
 	}
 	return team
 }

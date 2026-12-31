@@ -6,21 +6,26 @@ import (
 	"image"
 	"image/color"
 	"log"
+	"slices"
 
+	"gioui.org/font"
+	"gioui.org/io/key"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
+	"gioui.org/text"
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 	"gioui.org/x/explorer"
 	"github.com/cicadaclock/umango/internal/data"
+	"github.com/cicadaclock/umango/internal/races"
 	"github.com/cicadaclock/umango/internal/veteran"
 )
 
 const (
-	// Bounds of the content width, in percent of the page width
+	// Bounds of the content width in factors view, in percent of the page width
 	contentMinPercent = 60
 	contentMaxPercent = 80
 
@@ -39,10 +44,23 @@ const (
 	starSuffixes = " ★★★★★★★★★"
 
 	veteranPanelTitle = "Veteran List"
-	loadButtonText    = "Load veterans file…"
-	emptyListText     = "Load a veterans file to list the factors of each veteran"
+	loadButtonText    = "Load veterans…"
+	emptyListText     = "Load a veterans.json file to browse veterans and factors"
+	emptyFilterText   = "No veterans match the active filters"
 	loadErrorGap      = unit.Dp(10)
 )
+
+// Display modes of the veteran page
+const (
+	veteranViewTable = iota
+	veteranViewFactors
+	veteranViewCount
+)
+
+var veteranViewLabels = [veteranViewCount]string{
+	veteranViewTable:   "Table",
+	veteranViewFactors: "Factors",
+}
 
 // factorType is a succession_factor factor_type, which selects the color and display row of a
 // factor chip
@@ -108,6 +126,9 @@ type factorChips struct {
 // newFactorChips maps the factors of every veteran and its two parents in one batch, then
 // groups the chips of each veteran by display row, own factors first
 func newFactorChips(dataStore *data.DataStore, vets *veteran.VeteranSlice) factorChips {
+	if vets == nil || vets.Len() == 0 {
+		return factorChips{}
+	}
 	n := vets.Len()
 	var ids []int
 	ownEnds := make([]int, n)
@@ -170,42 +191,194 @@ func (c *factorChips) row(veteran, row int) (start, end int) {
 
 // veteranLoad carries a loaded veterans file to the window goroutine
 type veteranLoad struct {
+	vets  *veteran.VeteranSlice
 	chips factorChips
 	err   error
 }
 
-// veteranPage lists the factors of every veteran in a veterans file that the user chooses
+// veteranPage lists the loaded veterans as a sortable, filterable table or as factor cards
 type veteranPage struct {
-	dataStore  *data.DataStore
-	panel      panel
-	loadButton widget.Clickable
+	dataStore   *data.DataStore
+	panel       panel
+	loadButton  widget.Clickable
+	h2hButton   widget.Clickable
+	viewButtons [veteranViewCount]widget.Clickable
+	viewMode    int
 	// Whether the file picker is open
-	choosing  bool
-	loads     chan veteranLoad
-	loadError string
-	chips     factorChips
-	// Loaded veteran count text
+	choosing   bool
+	loads      chan veteranLoad
+	loadError  string
+	vets       *veteran.VeteranSlice
+	ttSummary  races.TTUmaSummary
+	roster     []rosterEntry
+	shown      []int
+	chips      factorChips
+	filter     rosterFilter
+	table      tableView
+	selectedId int
+	comparedId int
+	// Loaded and filtered veteran count text
 	veteranCount string
 	list         widget.List
-	// Content width in pixels, kept between the content width bounds
+	// Content width in pixels for factors view, kept between the content width bounds
 	width int
+	// Callbacks to share loaded veterans and jump to Head-to-Head
+	onVeteransLoaded func(vets *veteran.VeteranSlice)
+	onCompareH2H     func(idA, idB int)
 }
 
-// newVeteranPage returns an empty veteran page
-func newVeteranPage(dataStore *data.DataStore) *veteranPage {
-	return &veteranPage{
-		dataStore: dataStore,
-		panel:     panel{title: veteranPanelTitle},
-		loads:     make(chan veteranLoad, 1),
-		list:      widget.List{List: layout.List{Axis: layout.Vertical}},
+// newVeteranPage builds a veteran page with the initial veterans (if auto-loaded) and TT summary
+func newVeteranPage(
+	dataStore *data.DataStore,
+	vets *veteran.VeteranSlice,
+	summary races.TTUmaSummary,
+	onVeteransLoaded func(*veteran.VeteranSlice),
+	onCompareH2H func(idA, idB int),
+) *veteranPage {
+	p := &veteranPage{
+		dataStore:        dataStore,
+		panel:            panel{title: veteranPanelTitle},
+		loads:            make(chan veteranLoad, 1),
+		ttSummary:        summary,
+		table:            newTableView(rosterTableHeaders, rosterTableStyles, rosterRowHeight, true),
+		list:             widget.List{List: layout.List{Axis: layout.Vertical}},
+		onVeteransLoaded: onVeteransLoaded,
+		onCompareH2H:     onCompareH2H,
+	}
+	initRosterFilter(&p.filter)
+	p.table.sortColumn = rosterColRank
+	p.table.sortState = races.Descending
+	if vets != nil {
+		p.applyVeterans(vets, newFactorChips(dataStore, vets))
+	}
+	return p
+}
+
+// applyTTSummary updates TT membership and history metadata when TT results reload
+func (p *veteranPage) applyTTSummary(summary races.TTUmaSummary) {
+	p.ttSummary = summary
+	if p.vets != nil {
+		p.roster = buildVeteranRoster(p.dataStore, p.vets, p.ttSummary)
+		p.refreshShown()
 	}
 }
 
-// update opens the file picker on a load button click and applies a finished load
+// applyVeterans installs a newly loaded veterans slice and its prebuilt factor chips
+func (p *veteranPage) applyVeterans(vets *veteran.VeteranSlice, chips factorChips) {
+	p.vets = vets
+	p.chips = chips
+	p.roster = buildVeteranRoster(p.dataStore, vets, p.ttSummary)
+	p.table.widths = nil
+	p.refreshShown()
+	p.list.Position = layout.Position{}
+	p.table.scrollToTop()
+}
+
+// refreshShown applies the active filters and sort order and refreshes the table cells
+func (p *veteranPage) refreshShown() {
+	p.shown = p.shown[:0]
+	total := 0
+	for i := range p.roster {
+		if p.roster[i].vetIndex < 0 {
+			continue
+		}
+		total++
+		if p.filter.matches(&p.roster[i], false) {
+			p.shown = append(p.shown, i)
+		}
+	}
+	sortRosterIndices(p.roster, p.shown, p.table.sortColumn, p.table.sortState)
+	p.table.setColumns(buildRosterColumns(p.roster, p.shown))
+	p.syncSelectionRows()
+	switch {
+	case total == 0:
+		p.veteranCount = ""
+	case len(p.shown) == total:
+		p.veteranCount = fmt.Sprintf("%d veterans", total)
+	default:
+		p.veteranCount = fmt.Sprintf("%d of %d veterans", len(p.shown), total)
+	}
+}
+
+// syncSelectionRows highlights selectedId and comparedId in the table view
+func (p *veteranPage) syncSelectionRows() {
+	p.table.selectedRow = -1
+	p.table.comparedRow = -1
+	for row, idx := range p.shown {
+		id := p.roster[idx].id
+		if id == p.selectedId && p.selectedId != 0 {
+			p.table.selectedRow = row
+		}
+		if id == p.comparedId && p.comparedId != 0 {
+			p.table.comparedRow = row
+		}
+	}
+}
+
+// update handles toolbar, filter, table and Escape input and applies finished file loads
 func (p *veteranPage) update(gtx layout.Context, picker *explorer.Explorer, invalidate func()) {
 	if p.loadButton.Clicked(gtx) && !p.choosing {
 		p.choosing = true
 		go p.chooseFile(picker, invalidate)
+	}
+	if p.h2hButton.Clicked(gtx) && p.selectedId != 0 && p.onCompareH2H != nil {
+		p.onCompareH2H(p.selectedId, p.comparedId)
+	}
+	for mode := range veteranViewCount {
+		if p.viewButtons[mode].Clicked(gtx) {
+			p.viewMode = mode
+		}
+	}
+	if p.filter.update(gtx) {
+		p.refreshShown()
+		p.table.scrollToTop()
+		p.list.Position = layout.Position{}
+	}
+	if p.viewMode == veteranViewTable {
+		sortCol, row, mods := p.table.update(gtx)
+		if sortCol >= 0 {
+			if p.table.sortColumn == sortCol {
+				if p.table.sortState == races.Descending {
+					p.table.sortState = races.Ascending
+				} else {
+					p.table.sortState = races.Descending
+				}
+			} else {
+				p.table.sortColumn = sortCol
+				if sortCol == rosterColName || sortCol == rosterColCat || sortCol == rosterColStyle {
+					p.table.sortState = races.Ascending
+				} else {
+					p.table.sortState = races.Descending
+				}
+			}
+			p.refreshShown()
+		}
+		if row >= 0 && row < len(p.shown) {
+			id := p.roster[p.shown[row]].id
+			if mods.Contain(key.ModShortcut) {
+				if id == p.comparedId {
+					p.comparedId = 0
+				} else if id != p.selectedId {
+					p.comparedId = id
+				}
+			} else {
+				p.selectedId = id
+				if p.comparedId == id {
+					p.comparedId = 0
+				}
+			}
+			p.syncSelectionRows()
+		}
+	}
+	for {
+		e, ok := gtx.Event(key.Filter{Name: key.NameEscape})
+		if !ok {
+			break
+		}
+		if e, ok := e.(key.Event); ok && e.State == key.Press && p.comparedId != 0 {
+			p.comparedId = 0
+			p.syncSelectionRows()
+		}
 	}
 	select {
 	case result := <-p.loads:
@@ -217,9 +390,10 @@ func (p *veteranPage) update(gtx layout.Context, picker *explorer.Explorer, inva
 			p.loadError = result.err.Error()
 		default:
 			p.loadError = ""
-			p.chips = result.chips
-			p.veteranCount = fmt.Sprintf("%d veterans", p.chips.veteranCount())
-			p.list.Position = layout.Position{}
+			p.applyVeterans(result.vets, result.chips)
+			if p.onVeteransLoaded != nil {
+				p.onVeteransLoaded(result.vets)
+			}
 		}
 	default:
 	}
@@ -240,10 +414,10 @@ func (p *veteranPage) chooseFile(picker *explorer.Explorer, invalidate func()) {
 		p.loads <- veteranLoad{err: fmt.Errorf("load veterans: %w", err)}
 		return
 	}
-	p.loads <- veteranLoad{chips: newFactorChips(p.dataStore, vets)}
+	p.loads <- veteranLoad{vets: vets, chips: newFactorChips(p.dataStore, vets)}
 }
 
-// layout draws the toolbar above the veteran list
+// layout draws the filterable toolbar above the veteran table or factor cards
 func (p *veteranPage) layout(
 	gtx layout.Context,
 	theme *material.Theme,
@@ -258,31 +432,115 @@ func (p *veteranPage) layout(
 					return p.layoutToolbar(gtx, theme)
 				}),
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-					if p.chips.veteranCount() == 0 {
+					if p.vets == nil || p.vets.Len() == 0 {
 						return layoutCenteredText(gtx, theme, emptyListText, colorTextMuted)
 					}
-					return p.layoutList(gtx, theme)
+					if len(p.shown) == 0 {
+						return layoutCenteredText(gtx, theme, emptyFilterText, colorTextMuted)
+					}
+					if p.viewMode == veteranViewFactors {
+						return p.layoutFactorList(gtx, theme)
+					}
+					return p.table.layout(gtx, theme)
 				}),
 			)
 		},
 	)
 }
 
-// layoutToolbar draws the load button and the last load error
+// layoutToolbar draws the two-row compact filter and action strip
 func (p *veteranPage) layoutToolbar(gtx layout.Context, theme *material.Theme) layout.Dimensions {
-	return layoutPageToolbar(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layoutActionButton(gtx, theme, &p.loadButton, loadButtonText, p.choosing)
-			}),
-			layout.Rigid(layout.Spacer{Width: loadErrorGap}.Layout),
-			layout.Flexed(1, textLabel(theme, smallTextSize, p.loadError, colorError).Layout),
-		)
-	})
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layoutPageToolbar(gtx, func(gtx layout.Context) layout.Dimensions {
+				gap := layout.Rigid(layout.Spacer{Width: filterGroupGap}.Layout)
+				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layoutActionButton(gtx, theme, &p.loadButton, loadButtonText, p.choosing)
+					}),
+					gap,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return p.filter.layoutSearchBox(gtx, theme, "Search name or ID…")
+					}),
+					gap,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return p.filter.layoutTTFilterPills(gtx, theme)
+					}),
+					gap,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return p.layoutViewToggle(gtx, theme)
+					}),
+					gap,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						label := "Compare H2H"
+						if p.selectedId != 0 && p.comparedId != 0 {
+							label = "Compare Pair H2H"
+						}
+						return layoutActionButton(gtx, theme, &p.h2hButton, label, p.selectedId == 0)
+					}),
+					layout.Rigid(layout.Spacer{Width: loadErrorGap}.Layout),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						if p.loadError != "" {
+							return textLabel(theme, smallTextSize, p.loadError, colorError).Layout(gtx)
+						}
+						return layout.Dimensions{}
+					}),
+				)
+			})
+		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layoutTableToolbar(gtx, func(gtx layout.Context) layout.Dimensions {
+				gap := layout.Rigid(layout.Spacer{Width: filterGroupGap}.Layout)
+				smallGap := layout.Rigid(layout.Spacer{Width: toolbarLabelGap}.Layout)
+				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(layoutSectionLabel(theme, "Category")),
+					smallGap,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return p.filter.distance.layout(gtx, theme)
+					}),
+					gap,
+					layout.Rigid(layoutSectionLabel(theme, "Style")),
+					smallGap,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return p.filter.layoutStyleFilterPills(gtx, theme)
+					}),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						hint := ""
+						if p.viewMode == veteranViewTable {
+							hint = "Click to select · Ctrl+click to pair"
+						}
+						lbl := textLabel(theme, captionTextSize, hint, colorTextFaint)
+						lbl.Alignment = text.End
+						gtx.Constraints.Min.X = gtx.Constraints.Max.X
+						return lbl.Layout(gtx)
+					}),
+				)
+			})
+		}),
+	)
 }
 
-// layoutList draws the veteran list centered in the content width
-func (p *veteranPage) layoutList(gtx layout.Context, theme *material.Theme) layout.Dimensions {
+// layoutViewToggle draws Table and Factors mode pills
+func (p *veteranPage) layoutViewToggle(gtx layout.Context, theme *material.Theme) layout.Dimensions {
+	gap := gtx.Dp(filterGap)
+	var size image.Point
+	for mode := range veteranViewCount {
+		var hl highlightColors
+		if mode == p.viewMode {
+			hl = selectionHighlight
+		}
+		offset := op.Offset(image.Pt(size.X, 0)).Push(gtx.Ops)
+		dims := layoutPill(gtx, theme, &p.viewButtons[mode], veteranViewLabels[mode], hl)
+		offset.Pop()
+		size.X += dims.Size.X + gap
+		size.Y = max(size.Y, dims.Size.Y)
+	}
+	size.X = max(size.X-gap, 0)
+	return layout.Dimensions{Size: size}
+}
+
+// layoutFactorList draws the filtered veterans' factor chips centered in the content width
+func (p *veteranPage) layoutFactorList(gtx layout.Context, theme *material.Theme) layout.Dimensions {
 	available := gtx.Constraints.Max.X
 	p.width = steppedWidth(p.width, available)
 	defer op.Offset(image.Pt((available-p.width)/2, 0)).Push(gtx.Ops).Pop()
@@ -290,9 +548,9 @@ func (p *veteranPage) layoutList(gtx layout.Context, theme *material.Theme) layo
 	gtx.Constraints.Max.X = p.width
 	list := material.List(theme, &p.list)
 	styleScrollbar(&list.ScrollbarStyle)
-	dims := list.Layout(gtx, p.chips.veteranCount(),
-		func(gtx layout.Context, v int) layout.Dimensions {
-			return p.layoutVeteran(gtx, theme, v)
+	dims := list.Layout(gtx, len(p.shown),
+		func(gtx layout.Context, row int) layout.Dimensions {
+			return p.layoutVeteran(gtx, theme, &p.roster[p.shown[row]])
 		},
 	)
 	dims.Size.X = available
@@ -311,17 +569,52 @@ func steppedWidth(width, available int) int {
 	return width
 }
 
-// layoutVeteran draws the non-empty chip rows of veteran v above a separator
-func (p *veteranPage) layoutVeteran(gtx layout.Context, theme *material.Theme, v int) layout.Dimensions {
+// layoutVeteran draws a compact metadata header and the non-empty chip rows of entry above a divider
+func (p *veteranPage) layoutVeteran(gtx layout.Context, theme *material.Theme, entry *rosterEntry) layout.Dimensions {
+	v := entry.vetIndex
 	padding, gap := gtx.Dp(veteranPadding), gtx.Dp(chipGap)
 	width := gtx.Constraints.Max.X
 	y := padding
+
+	// Compact 1-line metadata header: Name · #ID · Rank · TT status · Stats
+	ttTag := ""
+	switch entry.ttStatus {
+	case ttStatusFielded:
+		ttTag = fmt.Sprintf(" · TT %s", entry.inTTCategory)
+	case ttStatusHistory:
+		ttTag = fmt.Sprintf(" · Hist %s", entry.inTTCategory)
+	}
+	c := &entry.contestant
+	metaText := fmt.Sprintf("#%d · Rank %d%s · %d/%d/%d/%d/%d · %s",
+		entry.id, entry.rankScore, ttTag,
+		c.Speed, c.Stamina, c.Power, c.Guts, c.Wit,
+		races.RunStyle(c.RunningStyle).String(),
+	)
+	offset := op.Offset(image.Pt(0, y)).Push(gtx.Ops)
+	headerDims := layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			lbl := textLabel(theme, textSize, entry.name, colorTextBright)
+			lbl.Font.Weight = font.SemiBold
+			return lbl.Layout(gtx)
+		}),
+		layout.Rigid(layout.Spacer{Width: toolbarLabelGap}.Layout),
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			lbl := textLabel(theme, smallTextSize, metaText, colorTextMuted)
+			if entry.ttStatus == ttStatusFielded {
+				lbl.Color = colorAccentBright
+			}
+			return lbl.Layout(gtx)
+		}),
+	)
+	offset.Pop()
+	y += headerDims.Size.Y + gap
+
 	for row := range factorRowCount {
 		start, end := p.chips.row(v, row)
 		if start == end {
 			continue
 		}
-		if y > padding {
+		if y > padding+headerDims.Size.Y+gap {
 			y += gap
 		}
 		offset := op.Offset(image.Pt(0, y)).Push(gtx.Ops)
@@ -385,4 +678,9 @@ func (p *veteranPage) layoutChip(gtx layout.Context, theme *material.Theme, i in
 	text.Add(gtx.Ops)
 	offset.Pop()
 	return size
+}
+
+// selectedVeteranIDs returns the currently selected and compared IDs (unused helper guard)
+func (p *veteranPage) hasVeteran(id int) bool {
+	return slices.ContainsFunc(p.roster, func(e rosterEntry) bool { return e.id == id })
 }
