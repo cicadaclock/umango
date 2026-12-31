@@ -2,7 +2,9 @@
 package data
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 
 	"github.com/cicadaclock/umango/internal/db"
 	"golang.org/x/sync/errgroup"
@@ -52,6 +54,16 @@ type DataStore struct {
 	generalSkills []db.GeneralSkill
 	// Base scores of a team trial race and the conditions that earn them
 	scoreRules []db.ScoreRule
+	// Skills that a career can buy, ordered by group, tier and rarity
+	purchasableSkills []db.PurchasableSkill
+	// Skill ID to index in purchasableSkills
+	purchasableIndex map[int]int
+	// Skills that each card offers, ordered by card and talent level
+	availableSkills []db.AvailableSkill
+	// Rank score band of each final grade in ascending order
+	singleModeRanks []db.SingleModeRank
+	// Skill ID to its rank score grade
+	skillGrades map[int]db.SkillGrade
 }
 
 // Init opens master.mdb and loads every lookup table into memory concurrently
@@ -83,8 +95,16 @@ func Init() (*DataStore, error) {
 	g.Go(func() (err error) { dataStore.raceConditions, err = db.RaceConditions(); return })
 	g.Go(func() (err error) { dataStore.generalSkills, err = db.GeneralSkills(); return })
 	g.Go(func() (err error) { dataStore.scoreRules, err = db.ScoreRules(); return })
+	g.Go(func() (err error) { dataStore.purchasableSkills, err = db.PurchasableSkills(); return })
+	g.Go(func() (err error) { dataStore.availableSkills, err = db.AvailableSkillSets(); return })
+	g.Go(func() (err error) { dataStore.singleModeRanks, err = db.SingleModeRanks(); return })
+	g.Go(func() (err error) { dataStore.skillGrades, err = db.SkillGrades(); return })
 	if err := g.Wait(); err != nil {
 		return &dataStore, fmt.Errorf("load db data: %w", err)
+	}
+	dataStore.purchasableIndex = make(map[int]int, len(dataStore.purchasableSkills))
+	for i := range dataStore.purchasableSkills {
+		dataStore.purchasableIndex[dataStore.purchasableSkills[i].Id] = i
 	}
 
 	return &dataStore, nil
@@ -249,4 +269,67 @@ func (dataStore *DataStore) RelationMembers(charaId int) []int {
 // RelationPoint returns the affinity points of a succession relation type
 func (dataStore *DataStore) RelationPoint(relationType int) int {
 	return dataStore.successionRelations[relationType]
+}
+
+// DefaultHintDiscounts is the skill point discount in percent of each hint level, used when the
+// career file holds no SKILL_TIPS_RATE
+var DefaultHintDiscounts = [6]int{0, 10, 20, 30, 35, 40}
+
+// PurchasableSkill returns a skill that a career can buy with skill points
+func (dataStore *DataStore) PurchasableSkill(id int) (db.PurchasableSkill, bool) {
+	i, ok := dataStore.purchasableIndex[id]
+	if !ok {
+		return db.PurchasableSkill{}, false
+	}
+	return dataStore.purchasableSkills[i], true
+}
+
+// PurchasableSkillsByGroup returns the purchasable skills of a group in ascending order of tier,
+// then rarity. The caller must not change them.
+func (dataStore *DataStore) PurchasableSkillsByGroup(groupId int) []db.PurchasableSkill {
+	skills := dataStore.purchasableSkills
+	lo, _ := slices.BinarySearchFunc(skills, groupId, func(s db.PurchasableSkill, g int) int { return cmp.Compare(s.GroupId, g) })
+	hi, _ := slices.BinarySearchFunc(skills, groupId+1, func(s db.PurchasableSkill, g int) int { return cmp.Compare(s.GroupId, g) })
+	return skills[lo:hi:hi]
+}
+
+// CardInnateSkills returns the skills that a card offers for purchase at a talent level
+func (dataStore *DataStore) CardInnateSkills(cardId, talentLevel int) []int {
+	skills := dataStore.availableSkills
+	lo, _ := slices.BinarySearchFunc(skills, cardId, func(a db.AvailableSkill, c int) int { return cmp.Compare(a.CardId, c) })
+	var ids []int
+	for i := lo; i < len(skills) && skills[i].CardId == cardId && skills[i].NeedRank <= talentLevel; i++ {
+		ids = append(ids, skills[i].SkillId)
+	}
+	return ids
+}
+
+// FinalGrade returns the final grade of a rank score, clamped to the lowest and highest grades
+func (dataStore *DataStore) FinalGrade(rankScore int) int {
+	ranks := dataStore.singleModeRanks
+	i, _ := slices.BinarySearchFunc(ranks, rankScore, func(r db.SingleModeRank, score int) int {
+		return cmp.Compare(r.MaxValue, score)
+	})
+	return ranks[min(i, len(ranks)-1)].Grade
+}
+
+// SkillGrade returns what a skill adds to the rank score of the uma that owns it
+func (dataStore *DataStore) SkillGrade(skillId int) db.SkillGrade {
+	return dataStore.skillGrades[skillId]
+}
+
+// SkillGradeValue returns the skill_data grade_value of a skill
+func (dataStore *DataStore) SkillGradeValue(skillId int) int {
+	return dataStore.skillGrades[skillId].Value
+}
+
+// DiscountedSkillPoints returns what a skill costs after the discount of its hint level and of
+// effects such as Fast Learner, rounded down. tipsRate holds the discount in percent of each hint
+// level, DefaultHintDiscounts when empty.
+func DiscountedSkillPoints(baseCost, hintLevel, effectDiscount int, tipsRate []int) int {
+	if len(tipsRate) == 0 {
+		tipsRate = DefaultHintDiscounts[:]
+	}
+	hint := tipsRate[min(max(hintLevel, 0), len(tipsRate)-1)]
+	return baseCost * max(0, 100-hint-effectDiscount) / 100
 }

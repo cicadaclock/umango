@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
@@ -181,6 +182,121 @@ func (db *DB) GeneralSkills() ([]GeneralSkill, error) {
 		return nil, fmt.Errorf("general skills: %w", err)
 	}
 	return result, nil
+}
+
+// PurchasableSkill is one skill that a career can buy with skill points: white ○ and ◎ skills,
+// gold skills and inherited uniques
+type PurchasableSkill struct {
+	Id, GroupId int
+	// Tier within the group, counted from 1 for the lowest tier
+	GroupRate int
+	// 1 white, 2 gold
+	Rarity int
+	// Rank score points that owning the skill adds
+	GradeValue int
+	// Skill point cost before any discount
+	NeedPoints    int
+	SkillCategory int
+	// ability_type_1_1 and ability_type_1_2: 1-5 stat passives, 9 HP recovery, 27 target speed,
+	// 28 lane movement, 31 acceleration
+	AbilityType1, AbilityType2 int
+}
+
+// PurchasableSkills returns every skill that a career can buy with skill points, ordered by group,
+// tier and rarity. Negative skills and skills that only events give are left out.
+func (db *DB) PurchasableSkills() ([]PurchasableSkill, error) {
+	result, err := queryRows(db.SqlDB, `SELECT s.id, s.group_id, s.group_rate, s.rarity, s.grade_value, n.need_skill_point,
+			s.skill_category, s.ability_type_1_1, s.ability_type_1_2
+		FROM skill_data AS s
+		JOIN single_mode_skill_need_point AS n ON n.id = s.id
+		WHERE n.solvable_type = 0 AND s.group_rate > 0
+		ORDER BY s.group_id, s.group_rate, s.rarity, s.id`,
+		func(rows *sql.Rows, s *PurchasableSkill) error {
+			return rows.Scan(&s.Id, &s.GroupId, &s.GroupRate, &s.Rarity, &s.GradeValue, &s.NeedPoints,
+				&s.SkillCategory, &s.AbilityType1, &s.AbilityType2)
+		})
+	if err != nil {
+		return nil, fmt.Errorf("purchasable skills: %w", err)
+	}
+	return result, nil
+}
+
+// AvailableSkill is one skill that a card offers for purchase from the start of a career once its
+// talent level reaches NeedRank
+type AvailableSkill struct {
+	CardId, SkillId, NeedRank int
+}
+
+// AvailableSkillSets returns the skills that each card offers, ordered by card and talent level
+func (db *DB) AvailableSkillSets() ([]AvailableSkill, error) {
+	result, err := queryRows(db.SqlDB, `SELECT c.id, a.skill_id, a.need_rank
+		FROM card_data AS c
+		JOIN available_skill_set AS a ON a.available_skill_set_id = c.available_skill_set_id
+		ORDER BY c.id, a.need_rank, a.id`,
+		func(rows *sql.Rows, a *AvailableSkill) error {
+			return rows.Scan(&a.CardId, &a.SkillId, &a.NeedRank)
+		})
+	if err != nil {
+		return nil, fmt.Errorf("available_skill_set: %w", err)
+	}
+	return result, nil
+}
+
+// SingleModeRank is the band of rank score that earns a final grade
+type SingleModeRank struct {
+	Grade, MinValue, MaxValue int
+}
+
+// SingleModeRanks returns the rank score band of each final grade in ascending order
+func (db *DB) SingleModeRanks() ([]SingleModeRank, error) {
+	result, err := queryRows(db.SqlDB, "SELECT t.id, t.min_value, t.max_value FROM single_mode_rank AS t ORDER BY t.min_value",
+		func(rows *sql.Rows, r *SingleModeRank) error {
+			return rows.Scan(&r.Grade, &r.MinValue, &r.MaxValue)
+		})
+	if err != nil {
+		return nil, fmt.Errorf("single_mode_rank: %w", err)
+	}
+	return result, nil
+}
+
+// SkillGrade is what a skill adds to the rank score of the uma that owns it
+type SkillGrade struct {
+	Value, Rarity int
+	// The distance type (1 short to 4 long) and running style (1 front to 4 end) that the skill's
+	// conditions require, otherwise 0. The aptitude for it scales Value.
+	DistanceType, RunningStyle int
+}
+
+// SkillGrades returns the rank score grade of every skill, uniques included
+func (db *DB) SkillGrades() (map[int]SkillGrade, error) {
+	rows, err := db.SqlDB.Query("SELECT t.id, t.grade_value, t.rarity, t.condition_1 || ' ' || t.condition_2 FROM skill_data AS t")
+	if err != nil {
+		return nil, fmt.Errorf("query skill_data grades: %w", err)
+	}
+	defer rows.Close()
+
+	result := make(map[int]SkillGrade, 2048)
+	var id int
+	var grade SkillGrade
+	var condition string
+	for rows.Next() {
+		if err := rows.Scan(&id, &grade.Value, &grade.Rarity, &condition); err != nil {
+			return nil, fmt.Errorf("scanning skill_data grades: %w", err)
+		}
+		grade.DistanceType = conditionDigit(condition, "distance_type==")
+		grade.RunningStyle = conditionDigit(condition, "running_style==")
+		result[id] = grade
+	}
+	return result, rows.Err()
+}
+
+// conditionDigit returns the digit that follows key in a skill condition, otherwise 0
+func conditionDigit(condition, key string) int {
+	i := strings.Index(condition, key) + len(key)
+	if i < len(key) || i >= len(condition) || condition[i] < '1' || condition[i] > '9' {
+		return 0
+	}
+	return int(condition[i] - '0')
 }
 
 // ScoreRules returns the base scores of a team trial race and the conditions that earn them
