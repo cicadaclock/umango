@@ -13,7 +13,7 @@ import (
 
 const (
 	// Interface version of the engine library that this package calls
-	interfaceVersion = 12
+	interfaceVersion = 13
 	// Longest failure text that this package reads from the library
 	errorTextCapacity = 1024
 )
@@ -215,7 +215,15 @@ func Open(files Files) (*Engine, error) {
 		return nil, fmt.Errorf("race engine library has interface version %d, expected %d", uint32(found), interfaceVersion)
 	}
 	directory := files.DataPath()
-	e.data, _, _ = open.Call(uintptr(unsafe.Pointer(unsafe.StringData(directory))), uintptr(len(directory)))
+	masterPath := files.MasterPath
+	e.data, _, _ = open.Call(
+		uintptr(unsafe.Pointer(unsafe.StringData(directory))),
+		uintptr(len(directory)),
+		uintptr(unsafe.Pointer(unsafe.StringData(masterPath))),
+		uintptr(len(masterPath)),
+	)
+	runtime.KeepAlive(directory)
+	runtime.KeepAlive(masterPath)
 	if e.data == 0 {
 		return nil, fmt.Errorf("load race engine data: %w", e.lastFailure())
 	}

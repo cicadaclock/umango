@@ -12,7 +12,7 @@ mod gpu_trials;
 
 use uma_race_sim::api::{Frame, HorseInput, HorseResult, RaceInput, SkillInput, event_kind, span_kind};
 use uma_race_sim::arena::{self, ArenaAllocator, ThreadArena};
-use uma_race_sim::data::{DataEra, GameData, corpus};
+use uma_race_sim::data::{DataEra, GameData, Master, corpus};
 use uma_race_sim::sim::defs::Phase;
 use uma_race_sim::sim::physics::{hp, stats};
 use uma_race_sim::sim::race::{self, DT, Race};
@@ -24,7 +24,7 @@ use uma_race_sim::sim::tick;
 static ALLOCATOR: ArenaAllocator = ArenaAllocator;
 
 /// Version of this interface, checked by the application when it loads the library.
-const INTERFACE_VERSION: u32 = 12;
+const INTERFACE_VERSION: u32 = 13;
 
 /// HP that runs out within this many meters of the goal does not count as running out short of the goal.
 const HP_OUT_GOAL_MARGIN: f32 = 0.1;
@@ -528,17 +528,33 @@ pub unsafe extern "C" fn racesim_last_error(buffer: *mut u8, capacity: usize) ->
     length
 }
 
-/// Loads the current game data from a folder, given as UTF-8. Returns null on failure. The data lasts for the life of
-/// the process.
+/// Loads the current game data from a folder, given as UTF-8, and replaces its master tables from `master_path` when
+/// non-empty and readable (for example, the game's live `master.mdb`). Returns null on failure. The data lasts for the
+/// life of the process.
 ///
 /// # Safety
-/// `directory` must be readable for `length` bytes.
+/// `directory` must be readable for `length` bytes, and `master_path` for `master_length` bytes when `master_length`
+/// is non-zero.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn racesim_open(directory: *const u8, length: usize) -> *mut GameData {
+pub unsafe extern "C" fn racesim_open(
+    directory: *const u8,
+    length: usize,
+    master_path: *const u8,
+    master_length: usize,
+) -> *mut GameData {
     guarded(std::ptr::null_mut(), || {
         let bytes = unsafe { std::slice::from_raw_parts(directory, length) };
         let path = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
-        let data = GameData::load(Path::new(path), DataEra::current())?;
+        let mut data = GameData::load(Path::new(path), DataEra::current())?;
+        if master_length > 0 && !master_path.is_null() {
+            let master_bytes = unsafe { std::slice::from_raw_parts(master_path, master_length) };
+            if let Ok(master_str) = std::str::from_utf8(master_bytes) {
+                if let Ok(master) = Master::load(Path::new(master_str)) {
+                    data.skills = master.skill_data.clone();
+                    data.master = master;
+                }
+            }
+        }
         Ok(Box::into_raw(Box::new(data)))
     })
 }

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/cicadaclock/umango/internal/db"
 )
 
 const (
@@ -20,11 +22,15 @@ var requiredDataEntries = [...]string{"master_sim.db", "race_paramdefine.json", 
 type Files struct {
 	// Folder of the engine files, which need not exist
 	Directory string
+	// Optional path of the game's live master.mdb, preferred over master_sim.db when readable
+	MasterPath string
 }
 
-// Locate finds the racesim folder beside the executable or, failing that, in the working directory
+// Locate finds the racesim folder beside the executable or, failing that, in the working directory,
+// along with the game's master.mdb path when available
 func Locate() Files {
-	return Files{Directory: findDirectory()}
+	masterPath, _ := db.DBPath()
+	return Files{Directory: findDirectory(), MasterPath: masterPath}
 }
 
 // findDirectory returns the first racesim folder that exists, or the folder beside the executable

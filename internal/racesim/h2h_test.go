@@ -544,3 +544,104 @@ func runH2HParityChild(t *testing.T) {
 	}
 	t.Logf("PARITY_RESULT:trials=%d hash=%x meanA=%v meanB=%v", report.TotalTrials, hash.Sum64(), report.StatsA.Mean, report.StatsB.Mean)
 }
+
+func TestOpenMasterPath(t *testing.T) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := Files{Directory: filepath.Join(root, "racesim")}
+	if len(files.Missing()) > 0 {
+		t.Skipf("engine files missing: %v", files.Missing())
+	}
+	// Missing master.mdb path falls back to master_sim.db cleanly
+	fallback := files
+	fallback.MasterPath = filepath.Join(t.TempDir(), "missing-master.mdb")
+	if _, err := Open(fallback); err != nil {
+		t.Fatalf("open with missing MasterPath failed: %v", err)
+	}
+	masterPath, err := db.DBPath()
+	if err != nil {
+		t.Skipf("no game master.mdb path: %v", err)
+	}
+	if _, err := os.Stat(masterPath); err != nil {
+		t.Skipf("game master.mdb absent: %v", err)
+	}
+	live := files
+	live.MasterPath = masterPath
+	engine, err := Open(live)
+	if err != nil {
+		t.Fatalf("open with live master.mdb failed: %v", err)
+	}
+	// Verify a skill present in master.mdb (and evolved skills) is recognized by the engine
+	ds, err := data.Init()
+	if err != nil {
+		t.Skipf("data.Init: %v", err)
+	}
+	ttDir, err := races.TeamTrialResultsDirectory()
+	if err != nil {
+		t.Skip(err)
+	}
+	byCategory, err := ReadRecentTeamRounds(ttDir, 1)
+	if err != nil || len(byCategory[int(races.Dirt)]) == 0 {
+		t.Skip("no saved Dirt TT rounds")
+	}
+	round := byCategory[int(races.Dirt)][0]
+	var courses []db.TeamTrialRace
+	for _, c := range ds.TeamTrialPool() {
+		if races.TeamTrialCategory(c.Distance, c.Ground) == races.Dirt {
+			courses = append(courses, c)
+		}
+	}
+	var saved savedTeamRace
+	if err := json.Unmarshal(round.SavedRace, &saved); err != nil {
+		t.Fatal(err)
+	}
+	var horse races.RaceHorseData
+	if err := json.Unmarshal(saved.Runners[round.Team[0].Index].Entry, &horse); err != nil {
+		t.Fatal(err)
+	}
+	// Evolved & gold skills from recent game updates, plus 106902111 (only in live master.mdb)
+	checkSkills := []int{101001111, 101001211, 202531, 202551, 106902111}
+	contestant := ContestantFromRaceHorse(horse, "LiveMasterTest")
+	contestant.RunningStyle = int(races.Pace)
+	contestant.Skills = make([]veteran.Skill, len(checkSkills))
+	for i, sid := range checkSkills {
+		contestant.Skills[i] = veteran.Skill{SkillId: sid, Level: 1}
+	}
+	config := &H2HConfig{
+		Engine:      engine,
+		ContestantA: contestant,
+		ContestantB: contestant,
+		Category:    races.Dirt,
+		Trials:      64,
+		Rounds:      []TeamRound{round},
+		Courses:     courses[:2],
+		Conditions:  ds.RaceConditions(),
+		ScoreRules:  ds.ScoreRules(),
+		SkillName:   ds.SkillName,
+		SkillRarity: ds.SkillRarity,
+		Seed:        42,
+	}
+	var stop atomic.Bool
+	report, err := RunH2H(config, &stop)
+	if err != nil {
+		t.Fatalf("RunH2H: %v", err)
+	}
+	byID := make(map[int]H2HSkillComparison, len(report.Skills))
+	for _, s := range report.Skills {
+		byID[s.SkillId] = s
+	}
+	for _, sid := range checkSkills {
+		s, ok := byID[sid]
+		if !ok {
+			t.Errorf("skill %d missing from report", sid)
+			continue
+		}
+		if s.ProcRateA <= 0 || s.AvgPointsA <= 0 {
+			t.Errorf("skill %d (%s) did not activate from live master.mdb: proc=%.1f%% pts=%.1f", sid, s.Name, s.ProcRateA*100, s.AvgPointsA)
+		} else {
+			t.Logf("skill %d (%s): proc=%.1f%% pts=%.1f", sid, s.Name, s.ProcRateA*100, s.AvgPointsA)
+		}
+	}
+}
