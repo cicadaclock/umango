@@ -26,6 +26,7 @@ import (
 	"github.com/cicadaclock/umango/internal/data"
 	"github.com/cicadaclock/umango/internal/logo"
 	"github.com/cicadaclock/umango/internal/races"
+	"github.com/cicadaclock/umango/internal/racesim"
 	"github.com/cicadaclock/umango/internal/veteran"
 	fontapi "github.com/go-text/typesetting/font"
 	ot "github.com/go-text/typesetting/font/opentype"
@@ -61,16 +62,18 @@ const (
 	tabHeadToHead
 	tabSimulator
 	tabSkillAnalysis
+	tabSkillOptimizer
 	tabCount
 )
 
 var (
 	tabTitles = [tabCount]string{
-		tabTeamTrials:    "TT Chart",
-		tabVeteranList:   "Veteran List",
-		tabHeadToHead:    "Head-to-Head",
-		tabSimulator:     "Simulator",
-		tabSkillAnalysis: "Skill Analysis",
+		tabTeamTrials:     "TT Chart",
+		tabVeteranList:    "Veteran List",
+		tabHeadToHead:     "Head-to-Head",
+		tabSimulator:      "Simulator",
+		tabSkillAnalysis:  "Skill Analysis",
+		tabSkillOptimizer: "Skill Optimizer",
 	}
 
 	// Weight instances of the Inter variable font that the full shaper adds
@@ -207,8 +210,9 @@ type screen struct {
 	teamTrials    *teamTrialsPage
 	veterans      *veteranPage
 	headToHead    *headToHeadPage
-	simulator     *simulatorPage
-	skillAnalysis *skillAnalysisPage
+	simulator      *simulatorPage
+	skillAnalysis  *skillAnalysisPage
+	skillOptimizer *skillOptimizerPage
 	// TT page data reloaded by the results watcher, holding at most one pending reload
 	reloads chan teamTrialsData
 }
@@ -253,6 +257,9 @@ func run(fontData []byte, shaper *text.Shaper) error {
 				if s.headToHead != nil {
 					s.headToHead.applyTTSummary(loaded.summary)
 				}
+				if s.skillOptimizer != nil {
+					s.skillOptimizer.applyTTSummary(loaded.summary)
+				}
 			default:
 			}
 			gtx := app.NewContext(&ops, e)
@@ -286,7 +293,13 @@ func (s *screen) applyLoad(result loadResult) {
 	})
 	s.simulator = newSimulatorPage(result.dataStore, engines)
 	s.skillAnalysis = newSkillAnalysisPage(result.dataStore, engines, result.resultsDir)
+	s.skillOptimizer = newSkillOptimizerPage(result.dataStore, engines, result.resultsDir, result.teamTrials.summary)
 	go watchTeamTrialResults(result.resultsDir, result.dataStore, s.deliverReload)
+	if careerPath, err := racesim.DefaultCareerFilePath(); err == nil {
+		go watchCareerSnapshot(careerPath, func(snap racesim.CareerSnapshot) {
+			s.skillOptimizer.deliverWatchedCareer(snap, careerPath, s.window.Invalidate)
+		})
+	}
 }
 
 // deliverReload passes a reload to the window goroutine, replacing a pending reload that was
@@ -327,6 +340,8 @@ func (s *screen) layout(gtx layout.Context) layout.Dimensions {
 					return s.simulator.layout(gtx, s.theme, s.explorer, s.window.Invalidate)
 				case tabSkillAnalysis:
 					return s.skillAnalysis.layout(gtx, s.theme, s.window.Invalidate)
+				case tabSkillOptimizer:
+					return s.skillOptimizer.layout(gtx, s.theme, s.explorer, s.window.Invalidate)
 				}
 				return s.teamTrials.layout(gtx, s.theme)
 			})
